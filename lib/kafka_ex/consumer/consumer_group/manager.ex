@@ -589,6 +589,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
   def terminate(reason, %State{} = state) do
     emit_termination_telemetry(reason, state)
+    stop_live_consumer(state)
 
     if is_nil(state.group_instance_id) do
       {:ok, _state} = leave(state)
@@ -938,6 +939,13 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
     {:ok, state}
   end
+
+  # A ConsumerGroup shutdown has stopped the consumers already and would deadlock on this call.
+  defp stop_live_consumer(%State{consumer_supervisor_pid: pid} = state) when is_pid(pid) do
+    if Process.alive?(pid), do: stop_consumer(state)
+  end
+
+  defp stop_live_consumer(_state), do: :ok
 
   @doc false
   # The options of the Kafka client a group member starts: Config defaults for

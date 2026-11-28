@@ -126,6 +126,10 @@
 
 ### Fixed
 
+* **A classic consumer group member that stops on its own commits before it leaves the group.**
+  When the member stopped after an error, it sent LeaveGroup first and its consumers made their
+  final commits afterwards, which the broker rejected, so the partitions' next owner processed
+  those messages again. The member now stops its consumers first, then leaves the group.
 * **`required_compression: [:zstd]` no longer requires `ezstd` on OTP 28+.** The boot check
   accepted only `ezstd`, so a client on OTP 28+ without it failed to start, although Kayrock
   uses the stdlib `:zstd` module there. The check now passes when `:zstd` or `:ezstd` loads.
