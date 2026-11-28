@@ -70,6 +70,7 @@ defmodule KafkaEx.TestSupport.StoreCase do
     %{
       supervisor: supervisor,
       store: ClientSupervisor.metadata_store(supervisor),
+      registry: ClientSupervisor.connection_registry(supervisor),
       reconnect_backoff: backoff,
       gate: gate
     }

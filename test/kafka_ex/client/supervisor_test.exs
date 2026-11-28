@@ -158,13 +158,13 @@ defmodule KafkaEx.Client.SupervisorTest do
       assert is_pid(store) and is_pid(connections) and is_pid(registry)
     end
 
-    test "stopped, takes its metadata store down and closes the store's metadata connection with :shutdown", %{
+    test "stopped, takes its metadata store down and closes its metadata connection with :shutdown", %{
       client: client,
       supervisor: supervisor,
       host: host
     } do
       store = ClientSupervisor.metadata_store(supervisor)
-      {:ok, metadata} = MetadataStore.connection(store, {host, 9092}, 1_000)
+      {:ok, metadata} = metadata_connection(store, {host, 9092})
       assert connections(supervisor) == [metadata]
       store_ref = Process.monitor(store)
       metadata_ref = Process.monitor(metadata)

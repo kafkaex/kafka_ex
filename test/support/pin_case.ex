@@ -239,6 +239,11 @@ defmodule KafkaEx.TestSupport.PinCase do
     assert_receive {:pin_closed, %{port: 9092}}, 5_000
   end
 
+  def metadata_connection(store, {host, port}) do
+    {_state, data} = :sys.get_state(store)
+    KafkaEx.Client.ConnectionRegistry.connect(data.registry, {host, port, :metadata}, 1_000)
+  end
+
   def fail_connection_start, do: with_env(:connection, :invalid)
 
   def with_request_timeout(ms), do: with_env(:request_timeout, ms)

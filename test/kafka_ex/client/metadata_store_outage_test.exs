@@ -7,9 +7,9 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
 
   test "while a restarted store loads, :random selections wait for its table and answer :timeout at the deadline" do
     with_request_timeout(100)
-    %{client: client, gate: gate} = start_pinned()
+    %{client: client, gate: gate} = pinned = start_pinned()
     PinGate.close(gate)
-    kill_store(client)
+    kill_store(pinned)
 
     {{metadata, api_versions}, _log} = with_log(fn -> {API.metadata(client), API.api_versions(client)} end)
 
@@ -19,9 +19,9 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
   end
 
   test "while a restarted store loads, a request waits for its table and succeeds once it loads" do
-    %{client: client, gate: gate} = start_pinned()
+    %{client: client, gate: gate} = pinned = start_pinned()
     PinGate.close(gate)
-    kill_store(client)
+    kill_store(pinned)
 
     waiting = Task.async(fn -> API.cluster_metadata(client) end)
     refute Task.yield(waiting, 300)
@@ -33,10 +33,10 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
 
   test "while a restarted store loads, cluster_metadata/1 waits for its table and answers :timeout at the deadline" do
     with_request_timeout(100)
-    %{client: client, gate: gate} = start_pinned()
+    %{client: client, gate: gate} = pinned = start_pinned()
     supervisor = :sys.get_state(client).supervisor
     PinGate.close(gate)
-    kill_store(client)
+    kill_store(pinned)
     assert %{active: 3} = Supervisor.count_children(supervisor)
 
     assert {:error, :timeout} = API.cluster_metadata(client)
@@ -184,7 +184,7 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
 
     :sys.resume(store)
     assert view == {:error, :timeout}
-    # Metadata requests go out on the store's own connections, which it hands out only when it answers.
+    # A Metadata request walks the brokers the store lists, which it does only when it answers.
     assert {:error, %Error{error: :timeout}} = refreshed
   end
 
@@ -206,10 +206,10 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
     @describetag pin_set: :invariant
 
     test "a store killed while every broker is black-holed: the client and its supervisor survive, and everything recovers" do
-      %{client: client, fake: fake, supervisor: supervisor, store: store} = start_outage_client()
+      %{client: client, fake: fake, supervisor: supervisor, store: store} = pinned = start_outage_client()
       FakeTransport.respond(fake, :api_versions, :no_reply)
 
-      kill(store)
+      kill_store(pinned)
       refute_receive :never, 500
 
       assert_outage_survived(client, supervisor)
@@ -310,7 +310,9 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
     on_exit(fn -> :telemetry.detach(handler) end)
   end
 
-  defp kill_store(client) do
+  # The store's connections outlive it, so only dropped ones make the restarted store connect again.
+  defp kill_store(%{client: client, fake: fake, host: host}) do
+    for port <- [9092, 9093], do: FakeTransport.close(fake, {host, port})
     store = :sys.get_state(client).store.pid
     ref = Process.monitor(store)
     Process.exit(store, :kill)

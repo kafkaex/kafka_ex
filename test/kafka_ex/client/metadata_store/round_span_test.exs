@@ -208,7 +208,7 @@ defmodule KafkaEx.Client.MetadataStore.RoundSpanTest do
   end
 
   defp candidate(ctx, port) do
-    {:ok, conn} = MetadataStore.connection(ctx.store, {ctx.host, port}, 1_000)
+    {:ok, conn} = metadata_connection(ctx.store, {ctx.host, port})
     {{ctx.host, port}, conn}
   end
 

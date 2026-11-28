@@ -31,6 +31,7 @@ defmodule KafkaEx.Client.Supervisor do
   defp children(%{store: store}) do
     store = Map.put(store, :supervisor, self())
     registry = Map.take(store, [:client, :supervisor, :connection])
+    store = Map.delete(store, :connection)
 
     [
       %{id: :connection_registry, start: {ConnectionRegistry, :start_link, [registry]}},

@@ -1,7 +1,6 @@
 defmodule KafkaEx.Client.ConnectionSemanticsTest do
   use KafkaEx.TestSupport.PinCase, async: false
 
-  alias KafkaEx.Client.MetadataStore
   alias KafkaEx.Messages.RecordMetadata
   alias KafkaEx.TestSupport.FakeTransport.Wire
 
@@ -113,7 +112,12 @@ defmodule KafkaEx.Client.ConnectionSemanticsTest do
     assert_backoff(client, {host, 9093}, call, 22)
 
     roles = for {{^host, 9093, role}, _pid} <- :ets.tab2list(:sys.get_state(client).conns), do: role
-    assert Enum.sort(roles) == [:coordinator, :data | for(partition <- 0..19, do: {:fetch, "wide", partition})]
+
+    assert Enum.sort(roles) == [
+             :coordinator,
+             :data,
+             :metadata | for(partition <- 0..19, do: {:fetch, "wide", partition})
+           ]
   end
 
   test "a request after the backoff interval connects with exactly one attempt" do
@@ -182,14 +186,15 @@ defmodule KafkaEx.Client.ConnectionSemanticsTest do
     {:ok, _} = API.heartbeat(client, "g", "m", 1)
 
     departing = for {{_host, 9093, _role}, pid} <- :ets.tab2list(:sys.get_state(client).conns), do: pid
-    assert length(departing) == 3
+    assert length(departing) == 4
+    connected = Enum.filter(departing, &match?({:connected, _data}, :sys.get_state(&1)))
     monitored = Enum.map(departing, &{&1, Process.monitor(&1)})
 
     FakeTransport.respond(fake, :metadata, Wire.metadata_fields([{1, host, 9092}], %{@topic => [1, 1]}))
     assert {:ok, _} = API.topics_metadata(client, [@topic])
 
     for {pid, ref} <- monitored, do: assert_receive({:DOWN, ^ref, :process, ^pid, :normal}, 5_000)
-    for _pid <- departing, do: assert_received({:pin_closed, %{port: 9093, reason: :metadata_update}})
+    for _pid <- connected, do: assert_received({:pin_closed, %{port: 9093, reason: :metadata_update}})
     refute_received {:pin_closed, _}
   end
 
@@ -235,7 +240,7 @@ defmodule KafkaEx.Client.ConnectionSemanticsTest do
     {window, opts} = Keyword.pop(opts, :window, 25)
     connection = [reconnect_window: window, stable_period: 0]
     pinned = start_pinned([client: client_opts, connection: connection] ++ opts)
-    _ = :sys.get_state(metadata_connection(pinned.client, pinned.host))
+    _ = :sys.get_state(client_metadata_connection(pinned.client, pinned.host))
     pinned
   end
 
@@ -290,13 +295,12 @@ defmodule KafkaEx.Client.ConnectionSemanticsTest do
 
   defp watch_old_connections(client, host) do
     [{_key, old}] = :ets.lookup(:sys.get_state(client).conns, {host, 9092, {:fetch, @topic, 0}})
-    metadata = metadata_connection(client, host)
+    metadata = client_metadata_connection(client, host)
     {{old, Process.monitor(old)}, {metadata, Process.monitor(metadata)}}
   end
 
-  # The metadata store owns the :metadata connections.
-  defp metadata_connection(client, host) do
-    {:ok, pid} = MetadataStore.connection(:sys.get_state(client).store.pid, {host, 9092}, 1_000)
+  defp client_metadata_connection(client, host) do
+    {:ok, pid} = metadata_connection(:sys.get_state(client).store.pid, {host, 9092})
     pid
   end
 

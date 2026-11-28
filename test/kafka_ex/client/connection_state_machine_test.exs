@@ -1322,25 +1322,22 @@ defmodule KafkaEx.Client.ConnectionStateMachineTest do
       assert_receive {:closed, %{reason: :shutdown}}, 1_000
     end
 
-    test "a connection stops when its owner dies, closing with :shutdown, or with :init_error for a {:shutdown, :init_error} exit",
-         %{fake: fake, host: host} do
-      for {exit_reason, close} <- [{:kill, :shutdown}, {{:shutdown, :init_error}, :init_error}] do
-        owner = spawn(fn -> receive do: (:never -> :ok) end)
+    test "a connection stops when its owner dies, closing with :shutdown", %{fake: fake, host: host} do
+      owner = spawn(fn -> receive do: (:never -> :ok) end)
 
-        args = %{
-          args(fake, host, port(), :metadata, ConnectionStateMachine.reconnect_backoff_table(), [])
-          | client: owner
-        }
+      args = %{
+        args(fake, host, port(), :metadata, ConnectionStateMachine.reconnect_backoff_table(), [])
+        | client: owner
+      }
 
-        conn = start_supervised!(%{ConnectionStateMachine.child_spec(args) | id: make_ref()})
-        monitor = Process.monitor(conn)
-        {:ok, _versions} = ConnectionStateMachine.connect(conn, 5_000)
+      conn = start_supervised!(%{ConnectionStateMachine.child_spec(args) | id: make_ref()})
+      monitor = Process.monitor(conn)
+      {:ok, _versions} = ConnectionStateMachine.connect(conn, 5_000)
 
-        Process.exit(owner, exit_reason)
+      Process.exit(owner, :kill)
 
-        assert_receive {:closed, %{reason: ^close}}, 1_000
-        assert_receive {:DOWN, ^monitor, :process, ^conn, :normal}, 1_000
-      end
+      assert_receive {:closed, %{reason: :shutdown}}, 1_000
+      assert_receive {:DOWN, ^monitor, :process, ^conn, :normal}, 1_000
     end
 
     test "format_status redacts the secrets fun and queued requests", %{fake: fake, host: host} do

@@ -212,8 +212,8 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
     recv_error(:closed, data)
   end
 
-  def handle_event(:info, {:DOWN, ref, :process, _pid, reason}, _state, %{owner_ref: ref} = data) do
-    stopped(if(reason == {:shutdown, :init_error}, do: :init_error, else: :shutdown), data)
+  def handle_event(:info, {:DOWN, ref, :process, _pid, _reason}, _state, %{owner_ref: ref} = data) do
+    stopped(:shutdown, data)
   end
 
   def handle_event(:info, {:EXIT, _pid, _reason}, _state, _data), do: :keep_state_and_data

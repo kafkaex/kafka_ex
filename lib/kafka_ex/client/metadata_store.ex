@@ -5,10 +5,11 @@ defmodule KafkaEx.Client.MetadataStore do
   require Logger
 
   alias KafkaEx.Client
-  alias KafkaEx.Client.ConnectionStateMachine
+  alias KafkaEx.Client.ConnectionRegistry
   alias KafkaEx.Client.MetadataLog
   alias KafkaEx.Client.MetadataStore.MetadataTable
   alias KafkaEx.Client.MetadataStore.Round
+  alias KafkaEx.Client.Supervisor, as: ClientSupervisor
   alias KafkaEx.Cluster.ClusterMetadata
   alias KafkaEx.Cluster.Topic
   alias KafkaEx.Config
@@ -25,12 +26,7 @@ defmodule KafkaEx.Client.MetadataStore do
           bootstrap: [address()],
           initial_topics: [binary()],
           interval: pos_integer(),
-          allow_auto_topic_creation: boolean(),
-          connection: %{
-            use_ssl: boolean(),
-            secrets: (-> map()),
-            reconnect_backoff: :ets.tid()
-          }
+          allow_auto_topic_creation: boolean()
         }
   @type refresh :: %{topics: [binary()], allow_auto_topic_creation: boolean()}
 
@@ -52,9 +48,6 @@ defmodule KafkaEx.Client.MetadataStore do
 
   @spec forget_coordinator(pid(), binary(), timeout()) :: :ok
   def forget_coordinator(store, group, timeout), do: :gen_statem.call(store, {:forget_coordinator, group}, timeout)
-
-  @spec connection(pid(), address(), timeout()) :: {:ok, pid() | nil}
-  def connection(store, address, timeout), do: :gen_statem.call(store, {:connection, address}, timeout)
 
   @spec candidates(pid(), timeout()) :: [address()]
   def candidates(store, timeout), do: :gen_statem.call(store, :candidates, timeout)
@@ -95,7 +88,6 @@ defmodule KafkaEx.Client.MetadataStore do
       bootstrap: args.bootstrap,
       interval: args.interval,
       allow_default: args.allow_auto_topic_creation,
-      connection: args.connection,
       opts: Config.metadata_store(),
       table: MetadataTable.new(),
       freshness: %{topics: %{}, brokers: 0},
@@ -103,7 +95,7 @@ defmodule KafkaEx.Client.MetadataStore do
       tickets: %{},
       versions: nil,
       current: nil,
-      conns: %{},
+      registry: nil,
       tracked: MapSet.new(args.initial_topics),
       known_missing: MapSet.new(),
       missing_logged_at: nil,
@@ -120,7 +112,10 @@ defmodule KafkaEx.Client.MetadataStore do
   end
 
   @impl :gen_statem
-  def handle_event(:internal, :start, :loading, data), do: start_load(data, [])
+  # A restarted registry restarts the store, so the pid looked up here never goes stale.
+  def handle_event(:internal, :start, :loading, data) do
+    start_load(%{data | registry: ClientSupervisor.connection_registry(data.supervisor)}, [])
+  end
 
   def handle_event({:call, from}, :await_ready, :loading, data) do
     {:keep_state, %{data | boot_waiters: data.boot_waiters ++ [from]}}
@@ -155,11 +150,6 @@ defmodule KafkaEx.Client.MetadataStore do
   def handle_event({:call, from}, {:forget_coordinator, group}, _state, data) do
     MetadataTable.drop_coordinator(data.table, group)
     {:keep_state_and_data, [{:reply, from, :ok}]}
-  end
-
-  def handle_event({:call, from}, {:connection, address}, _state, data) do
-    {data, pid} = ensure_connection(data, address)
-    {:keep_state, data, [{:reply, from, {:ok, pid}}]}
   end
 
   def handle_event({:call, from}, :candidates, _state, data) do
@@ -200,7 +190,7 @@ defmodule KafkaEx.Client.MetadataStore do
 
   def handle_event(:info, {:DOWN, mref, :process, _pid, _reason}, state, data) do
     case take_round(data, &(&1.mref == mref)) do
-      {nil, data} -> {:keep_state, connection_down(data, mref)}
+      {nil, _data} -> :keep_state_and_data
       {round, data} -> finish(round, {:error, :round_down}, state, data)
     end
   end
@@ -256,12 +246,6 @@ defmodule KafkaEx.Client.MetadataStore do
     Logger.debug("#{inspect(__MODULE__)} ignoring #{inspect(type)} #{inspect(content, limit: 5)}")
     :keep_state_and_data
   end
-
-  @impl :gen_statem
-  def format_status(status), do: Map.update(status, :data, nil, &redact/1)
-
-  defp redact(%{connection: connection} = data), do: %{data | connection: %{connection | secrets: :redacted}}
-  defp redact(data), do: data
 
   defp track(data, {:refresh, %{topics: topics}}), do: %{data | tracked: MapSet.union(data.tracked, MapSet.new(topics))}
   defp track(data, _msg), do: data
@@ -411,9 +395,9 @@ defmodule KafkaEx.Client.MetadataStore do
 
   defp start_round(data, key, waiters, reasons) do
     {kind, request_opts, addresses} = round_request(data, key)
-    {data, candidates} = Enum.reduce(addresses, {data, []}, &add_candidate/2)
+    candidates = Enum.flat_map(addresses, &candidate(data, &1))
     seq = data.seq + 1
-    {spec, bound} = round_spec(data, kind, request_opts, Enum.reverse(candidates))
+    {spec, bound} = round_spec(data, kind, request_opts, candidates)
     ref = make_ref()
     store = self()
     {pid, mref} = spawn_monitor(fn -> send(store, {:round, ref, Round.run(spec)}) end)
@@ -476,11 +460,14 @@ defmodule KafkaEx.Client.MetadataStore do
     [topics: MapSet.to_list(data.tracked), allow_auto_topic_creation: allow]
   end
 
-  defp add_candidate(address, {data, candidates}) do
-    case ensure_connection(data, address) do
-      {data, nil} -> {data, candidates}
-      {data, pid} -> {data, [{address, pid} | candidates]}
+  # No connection while the connection supervisor restarts; that restart takes the store along.
+  defp candidate(data, {host, port} = address) do
+    case ConnectionRegistry.connect(data.registry, {host, port, :metadata}, @call_timeout) do
+      {:ok, pid} -> [{address, pid}]
+      :restarting -> []
     end
+  catch
+    :exit, _reason -> []
   end
 
   defp take_round(data, match) do
@@ -585,7 +572,8 @@ defmodule KafkaEx.Client.MetadataStore do
     case MetadataTable.apply(data.table, metadata, %{seq: seq, scope: scope}, data.freshness) do
       {:applied, freshness} ->
         send(data.client, {:kafka_ex_metadata_store, :swapped})
-        {:applied, prune_freshness(stop_departed(%{data | freshness: freshness}))}
+        ConnectionRegistry.retain(data.registry, Enum.map(MetadataTable.brokers(data.table), &{&1.host, &1.port}))
+        {:applied, prune_freshness(%{data | freshness: freshness})}
 
       :ignored ->
         {:ignored, data}
@@ -650,48 +638,6 @@ defmodule KafkaEx.Client.MetadataStore do
   defp current_first(current, addresses) do
     if current in addresses, do: [current | Enum.shuffle(addresses -- [current])], else: Enum.shuffle(addresses)
   end
-
-  defp ensure_connection(data, address) do
-    case data.conns do
-      %{^address => %{pid: pid}} ->
-        {data, pid}
-
-      _ ->
-        case Client.start_connection(data.supervisor, connection_args(data, address)) do
-          {:ok, pid} -> {%{data | conns: Map.put(data.conns, address, %{pid: pid, ref: Process.monitor(pid)})}, pid}
-          :restarting -> {data, nil}
-        end
-    end
-  end
-
-  defp connection_args(data, {host, port}) do
-    data.connection
-    |> Map.take([:use_ssl, :secrets, :reconnect_backoff])
-    |> Map.merge(%{client: self(), host: host, port: port, role: :metadata})
-  end
-
-  defp stop_departed(data) do
-    addresses = MapSet.new(MetadataTable.brokers(data.table), &{&1.host, &1.port})
-    {departed, kept} = Enum.split_with(data.conns, fn {address, _conn} -> not MapSet.member?(addresses, address) end)
-
-    Enum.each(departed, fn {_address, conn} ->
-      Process.demonitor(conn.ref, [:flush])
-      ConnectionStateMachine.stop(conn.pid, :metadata_update)
-    end)
-
-    current = if MapSet.member?(addresses, data.current), do: data.current
-    %{data | conns: Map.new(kept), current: current}
-  end
-
-  defp connection_down(data, mref) do
-    case Enum.find(data.conns, fn {_address, conn} -> conn.ref == mref end) do
-      nil -> data
-      {address, _conn} -> %{data | conns: Map.delete(data.conns, address), current: unless_current(data, address)}
-    end
-  end
-
-  defp unless_current(%{current: address}, address), do: nil
-  defp unless_current(%{current: current}, _address), do: current
 
   defp now, do: System.monotonic_time(:millisecond)
 end

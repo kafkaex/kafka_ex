@@ -279,8 +279,9 @@ defmodule KafkaEx.Client do
 
   # Never raises, so the boot's own error is the one raised.
   defp stop_supervisor_after_failed_boot(supervisor, store) do
-    connections = Enum.map(boot_connections(supervisor), fn pid -> {pid, Process.monitor(pid)} end)
     stop_store(store)
+    connections = Enum.map(boot_connections(supervisor), fn pid -> {pid, Process.monitor(pid)} end)
+    Enum.each(connections, fn {pid, _ref} -> ConnectionStateMachine.stop(pid, :init_error) end)
 
     Enum.each(connections, fn {pid, ref} ->
       receive do
@@ -393,7 +394,7 @@ defmodule KafkaEx.Client do
 
   @impl true
   def handle_info({:kafka_ex_metadata_store, :swapped}, state) do
-    {:noreply, state |> ensure_store() |> stop_departed_connections()}
+    {:noreply, ensure_store(state)}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{permit: {_holder, ref}} = state) do
@@ -422,26 +423,6 @@ defmodule KafkaEx.Client do
       {:registered_name, []} -> self()
       {:registered_name, name} -> name
     end
-  end
-
-  # An empty broker list means the table is gone, not that every broker departed.
-  defp stop_departed_connections(state) do
-    case brokers(state) do
-      [] -> state
-      brokers -> stop_unadvertised(state, MapSet.new(brokers, &{&1.host, &1.port}))
-    end
-  end
-
-  # The registry deletes each row on the connection's :DOWN.
-  defp stop_unadvertised(state, advertised) do
-    for {{host, port, _role}, pid} <- :ets.tab2list(state.conns), not MapSet.member?(advertised, {host, port}) do
-      ConnectionStateMachine.stop(pid, :metadata_update)
-    end
-
-    state
-  rescue
-    # A restarted registry took its table and connections with it before the client saw the store's :DOWN.
-    ArgumentError -> state
   end
 
   # Until a store and its registry answer, the client keeps store: nil and callers wait for the table.
@@ -553,7 +534,6 @@ defmodule KafkaEx.Client do
     MetadataTable.select(tid, selector, hints_for(context, selector))
   end
 
-  defp brokers(%State{store: nil}), do: []
   defp brokers(%State{store: %{tid: tid}}), do: MetadataTable.brokers(tid)
 
   defp cached_topics(%State{store: %{tid: tid}}, topics) do
@@ -1511,15 +1491,6 @@ defmodule KafkaEx.Client do
     :exit, _reason -> {:error, :timeout, @no_bytes}
   end
 
-  # The store answers nil while its connection supervisor restarts, and that restart takes the store along.
-  defp ensure_connection(context, {host, port, :metadata}) do
-    case with_store(context, :stale_context, &MetadataStore.connection(&1.pid, {host, port}, &2)) do
-      {:ok, nil} -> :stale_context
-      {:ok, pid} -> pid
-      :stale_context -> :stale_context
-    end
-  end
-
   defp ensure_connection(context, key) do
     case registered(context.conns, key) do
       nil -> connect(context, key)
@@ -1548,18 +1519,6 @@ defmodule KafkaEx.Client do
     # A wait the deadline cut short ends on :timeout, as a route the deadline cut short does.
     :exit, {:timeout, _call} -> if time_left(context.deadline) == 0, do: {:error, :timeout}, else: nil
     :exit, {reason, _call} when reason in [:noproc, :shutdown, :killed] -> :stale_context
-  end
-
-  @doc false
-  # While the client supervisor restarts the connection supervisor there is none, or a dying one, to start under.
-  @spec start_connection(pid(), map()) :: DynamicSupervisor.on_start_child() | :restarting
-  def start_connection(supervisor, args) do
-    case ClientSupervisor.connection_supervisor(supervisor) do
-      nil -> :restarting
-      connections -> DynamicSupervisor.start_child(connections, {ConnectionStateMachine, args})
-    end
-  catch
-    :exit, {reason, _call} when reason in [:noproc, :shutdown, :killed] -> :restarting
   end
 
   # Binds the two values, not the state, so a connection never holds the client's state.
