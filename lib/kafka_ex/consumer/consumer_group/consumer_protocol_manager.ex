@@ -1701,7 +1701,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
           nil -> interval
         end
 
-      spawn_monitor(fn -> keepalive_loop(client, group, opts, min(first, interval), interval) end)
+      # Linked: a manager killed before stop_keepalive/1 must not leave it heartbeating forever.
+      Process.spawn(fn -> keepalive_loop(client, group, opts, min(first, interval), interval) end, [:link, :monitor])
     end
   end
 

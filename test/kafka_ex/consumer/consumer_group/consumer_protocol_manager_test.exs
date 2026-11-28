@@ -1310,6 +1310,25 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
   end
 
   describe "shutdown keepalive" do
+    test "the keepalive dies with a manager killed during its shutdown" do
+      quiet(fn ->
+        %{manager: manager} = start_group()
+        {_member_id, %{0 => p0}} = join_with([0])
+        :ok = await_state(manager, &(&1.inflight == nil and &1.heartbeat_interval_ms == @long_interval))
+        :sys.replace_state(manager, &%{&1 | heartbeat_interval_ms: 100})
+        :ok = GenServer.call(p0, :block_stop)
+        spawn(fn -> GenServer.stop(manager, :shutdown, 30_000) end)
+        assert_receive {:stop_blocked, ^p0, {"a", 0}}, 2_000
+
+        {{keepalive, _tag}, _hb} = next_heartbeat(1_000)
+        ref = Process.monitor(keepalive)
+        Process.exit(manager, :kill)
+
+        assert_receive {:DOWN, ^ref, :process, ^keepalive, :killed}, 1_000
+        send(p0, :release_stop)
+      end)
+    end
+
     test "a heartbeat in flight at shutdown is awaited; the keepalive sends its new epoch and the owned set" do
       quiet(fn ->
         %{manager: manager} = start_group()

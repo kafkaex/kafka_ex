@@ -130,6 +130,11 @@
   When the member stopped after an error, it sent LeaveGroup first and its consumers made their
   final commits afterwards, which the broker rejected, so the partitions' next owner processed
   those messages again. The member now stops its consumers first, then leaves the group.
+* **A KIP-848 group member killed while it shuts down no longer leaves its shutdown heartbeat
+  running.** The process that keeps the member in the group while its consumers stop was not
+  linked to the member, so a member killed in that window (e.g. after its shutdown timeout) left it
+  retrying heartbeats forever; with a client the member does not own, it kept a member the broker
+  saw as alive, holding partitions nobody consumed. It now dies with the member.
 * **`required_compression: [:zstd]` no longer requires `ezstd` on OTP 28+.** The boot check
   accepted only `ezstd`, so a client on OTP 28+ without it failed to start, although Kayrock
   uses the stdlib `:zstd` module there. The check now passes when `:zstd` or `:ezstd` loads.
