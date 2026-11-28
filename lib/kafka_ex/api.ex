@@ -428,11 +428,9 @@ defmodule KafkaEx.API do
   @spec list_offsets(client, [{topic_name, [partition_offset_request]}], opts) ::
           {:ok, list(Offset.t())} | {:error, any}
   def list_offsets(client, [{topic, [partition_request]}], opts \\ []) do
-    case call_client(client, &{:list_offsets, [{topic, [partition_request]}], &1}, opts, generic_call_budget()) do
-      {:ok, offsets} -> {:ok, offsets}
-      {:error, %{error: error_atom}} -> {:error, error_atom}
-      {:error, error_atom} -> {:error, error_atom}
-    end
+    client
+    |> call_client(&{:list_offsets, [{topic, [partition_request]}], &1}, opts, generic_call_budget())
+    |> normalize_reply()
   end
 
   # ---------------------------------------------------------------------------
@@ -590,11 +588,7 @@ defmodule KafkaEx.API do
   @spec api_versions(client) :: {:ok, ApiVersions.t()} | {:error, error_atom}
   @spec api_versions(client, opts) :: {:ok, ApiVersions.t()} | {:error, error_atom}
   def api_versions(client, opts \\ []) do
-    case call_client(client, &{:api_versions, &1}, opts, generic_call_budget()) do
-      {:ok, versions} -> {:ok, versions}
-      {:error, %{error: error_atom}} -> {:error, error_atom}
-      {:error, error_atom} -> {:error, error_atom}
-    end
+    client |> call_client(&{:api_versions, &1}, opts, generic_call_budget()) |> normalize_reply()
   end
 
   @doc """
@@ -1024,11 +1018,7 @@ defmodule KafkaEx.API do
   def fetch_committed_offset(client, consumer_group, topic, partitions, opts \\ []) do
     message = &{:offset_fetch, consumer_group, [{topic, partitions}], &1}
 
-    case call_client(client, message, opts, generic_call_budget()) do
-      {:ok, offsets} -> {:ok, offsets}
-      {:error, %{error: error_atom}} -> {:error, error_atom}
-      {:error, error_atom} -> {:error, error_atom}
-    end
+    client |> call_client(message, opts, generic_call_budget()) |> normalize_reply()
   end
 
   @doc """
@@ -1064,11 +1054,7 @@ defmodule KafkaEx.API do
   def commit_offset(client, consumer_group, topic, partitions, opts \\ []) do
     message = &{:offset_commit, consumer_group, [{topic, partitions}], &1}
 
-    case call_client(client, message, opts, generic_call_budget()) do
-      {:ok, offsets} -> {:ok, offsets}
-      {:error, %{error: error_atom}} -> {:error, error_atom}
-      {:error, error_atom} -> {:error, error_atom}
-    end
+    client |> call_client(message, opts, generic_call_budget()) |> normalize_reply()
   end
 
   # ---------------------------------------------------------------------------

@@ -126,4 +126,17 @@ defmodule KafkaEx.Pins.MetadataContractPinTest do
 
     refute Map.has_key?(metadata.topics, @topic)
   end
+
+  test "a metadata reply the parser cannot read is an error for the caller, not an exception" do
+    %{client: client} = start_pinned()
+    test = self()
+
+    Mimic.stub(Kayrock.ErrorCode, :code_to_atom, fn code ->
+      if self() == test, do: raise(ArgumentError), else: Mimic.call_original(Kayrock.ErrorCode, :code_to_atom, [code])
+    end)
+
+    {result, _log} = with_log(fn -> API.metadata(client) end)
+
+    assert {:error, %KafkaEx.Client.Error{error: :parse_error}} = result
+  end
 end

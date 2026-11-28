@@ -123,9 +123,14 @@
   builders (now one `RequestBuilder.build/3`), the `KafkaEx.Client.ResponseParser.*_response` functions that
   only called the protocol's `parse_response` (use `KafkaEx.Protocol.KayrockProtocol.parse_response/2,3`),
   and `KafkaEx.Client.RequestContext`.
+* `KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers.check_for_errors/1`, which nothing called, was removed.
 
 ### Fixed
 
+* **`KafkaEx.API.metadata/2,3` no longer crashes its caller when a Metadata reply fails to convert.**
+  The reply parser rescued the failure into a shape the client did not handle, so the caller's
+  process crashed with `CaseClauseError`. That failure is now returned as
+  `{:error, %KafkaEx.Client.Error{error: :parse_error}}`, as documented for metadata errors.
 * **A classic consumer group member that stops on its own commits before it leaves the group.**
   When the member stopped after an error, it sent LeaveGroup first and its consumers made their
   final commits afterwards, which the broker rejected, so the partitions' next owner processed
