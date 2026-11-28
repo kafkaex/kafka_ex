@@ -99,6 +99,15 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerNonblockingTest do
     Supervisor.stop(sup)
   end
 
+  test "assignments asked for before the first sync are an empty list" do
+    sup = start_group(1)
+    assert_receive {:join_held, _from}, 2_000
+
+    assert ConsumerGroup.assignments(sup, 1_000) == []
+
+    Supervisor.stop(sup)
+  end
+
   test "a group stopped during a rejoin leaves the group within its shutdown budget" do
     sup = start_group(2)
     assert_receive {:started, {"t", 0}}, 2_000
