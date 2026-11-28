@@ -1653,15 +1653,6 @@ defmodule KafkaEx.Consumer.GenConsumer do
     Telemetry.emit_commit_failed(state.group, state.topic, state.partition, state.acked_offset, kind, error)
   end
 
-  # Test seam. Allows the test suite to exercise handle_commit_error without
-  # mocking KafkaExAPI.commit_offset/5. Arg order matches handle_commit_error
-  # (error, state) rather than the state-first convention, because this seam
-  # is purely a 1:1 passthrough.
-  @doc false
-  @spec commit_for_test(Retry.error(), State.t()) ::
-          {:noreply, State.t()} | {:stop, term(), State.t()}
-  def commit_for_test(error, state), do: handle_commit_error(error, state)
-
   # OffsetFetch errors that reject the member itself (KIP-848 only).
   @membership_rejections [:stale_member_epoch, :unknown_member_id, :fenced_member_epoch]
 

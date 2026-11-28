@@ -1,74 +1,129 @@
 defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRejoinTest do
-  @moduledoc """
-  Unit tests for Manager's rejoin_required handling.
+  use ExUnit.Case, async: false
 
-  Specifically targets `drain_stale_rejoin_casts/2` — the mailbox coalescer
-  that absorbs queued `:rejoin_required` casts tagged with the pre-rebalance
-  generation. Casts tagged with the NEW generation (from fresh GenConsumers
-  that hit a real fatal error post-rebalance) are preserved.
+  setup {KafkaEx.Test.MockClient, :stub_request_globally}
 
-  The full-path cast handler is covered by integration tests.
-  """
-  use ExUnit.Case, async: true
+  import ExUnit.CaptureLog
+  import KafkaEx.TestSupport.ProcessHelpers
+
   alias KafkaEx.Consumer.ConsumerGroup.Manager
+  alias KafkaEx.Consumer.GenConsumer
+  alias KafkaEx.Messages.JoinGroup
+  alias KafkaEx.Messages.LeaveGroup
+  alias KafkaEx.Messages.SyncGroup
+  alias KafkaEx.Test.MockClient
+  alias KafkaEx.TestSupport.TestGenConsumer
 
-  describe "drain_for_test/1 drops stale-generation casts" do
-    test "drains all casts tagged with the stale generation" do
-      Enum.each(1..7, fn _ ->
-        send(self(), {:"$gen_cast", {:rejoin_required, :illegal_generation, 5}})
-      end)
+  @group "rejoin-group"
 
-      assert Manager.drain_for_test(5) == 7
+  setup do
+    test_pid = self()
+    handler_id = {__MODULE__, make_ref()}
+
+    :telemetry.attach(
+      handler_id,
+      [:kafka_ex, :consumer, :rebalance],
+      fn _event, _measurements, %{group_id: @group, reason: reason}, _ -> send(test_pid, {:rebalance, reason}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler_id) end)
+
+    {:ok, mock} =
+      MockClient.start_link(%{
+        join_group: {:ok, %JoinGroup{member_id: "m1", leader_id: "m2", generation_id: 1, members: []}},
+        sync_group: {:ok, %SyncGroup{partition_assignments: []}},
+        leave_group: {:ok, %LeaveGroup{}}
+      })
+
+    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
+    opts = [supervisor_pid: sup, client: mock, heartbeat_interval: 60_000, session_timeout: 10_000]
+    {:ok, manager} = Manager.start_link({{GenConsumer, TestGenConsumer}, @group, ["t"], opts})
+    Enum.each([mock, sup, manager], &Process.unlink/1)
+
+    on_exit(fn ->
+      stop_safely(manager)
+      stop_safely(sup)
+      stop_safely(mock)
+    end)
+
+    await_generation(manager, 1)
+    %{manager: manager}
+  end
+
+  defp await_generation(manager, generation) do
+    if :sys.get_state(manager).generation_id == generation do
+      :ok
+    else
+      Process.sleep(5)
+      await_generation(manager, generation)
     end
+  end
 
-    test "returns 0 when no matching casts are queued" do
-      assert Manager.drain_for_test(5) == 0
+  # The casts reach the manager together, as from sibling consumers that failed at once.
+  defp cast_all(manager, casts) do
+    :sys.suspend(manager)
+    Enum.each(casts, &GenServer.cast(manager, &1))
+    :sys.resume(manager)
+  end
+
+  # :sys.get_state/1 returns once the manager has handled every cast queued before it.
+  defp settled_rebalances(manager) do
+    :sys.get_state(manager)
+    count_rebalances()
+  end
+
+  defp count_rebalances do
+    receive do
+      {:rebalance, {:commit_fatal, _}} -> 1 + count_rebalances()
+    after
+      0 -> 0
     end
+  end
 
-    test "preserves casts tagged with a DIFFERENT (fresh) generation" do
-      # stale casts from old gen
-      send(self(), {:"$gen_cast", {:rejoin_required, :illegal_generation, 5}})
-      send(self(), {:"$gen_cast", {:rejoin_required, :illegal_generation, 5}})
-      # fresh cast from new gen (should survive)
-      send(self(), {:"$gen_cast", {:rejoin_required, :unknown_member_id, 6}})
+  test "casts from the pre-rebalance generation queued behind the first one trigger no further rebalance",
+       %{manager: manager} do
+    capture_log(fn ->
+      cast_all(manager, [
+        {:rejoin_required, :illegal_generation, 1},
+        {:rejoin_required, :illegal_generation, 1},
+        {:rejoin_required, :unknown_member_id, 0},
+        {:rejoin_required, :illegal_generation, nil},
+        {:rejoin_required, :illegal_generation}
+      ])
 
-      assert Manager.drain_for_test(5) == 2
+      assert settled_rebalances(manager) == 1
+      stop_safely(manager)
+    end)
+  end
 
-      assert_received {:"$gen_cast", {:rejoin_required, :unknown_member_id, 6}}
-    end
+  test "a cast from a newer generation still triggers a rebalance", %{manager: manager} do
+    capture_log(fn ->
+      cast_all(manager, [
+        {:rejoin_required, :illegal_generation, 1},
+        {:rejoin_required, :illegal_generation, 1},
+        {:rejoin_required, :unknown_member_id, 2}
+      ])
 
-    test "drains legacy 2-tuple casts (no generation tag) as stale" do
-      send(self(), {:"$gen_cast", {:rejoin_required, :illegal_generation}})
-      send(self(), {:"$gen_cast", {:rejoin_required, :unknown_member_id}})
+      assert settled_rebalances(manager) == 2
+      stop_safely(manager)
+    end)
+  end
 
-      assert Manager.drain_for_test(42) == 2
-    end
+  test "a manager without a generation drops every queued cast", %{manager: manager} do
+    capture_log(fn ->
+      :sys.suspend(manager)
+      :sys.replace_state(manager, &%{&1 | generation_id: nil})
 
-    test "leaves non-matching messages in the mailbox" do
-      send(self(), {:"$gen_cast", {:rejoin_required, :illegal_generation, 5}})
-      send(self(), {:"$gen_cast", {:other_event, :foo}})
-      send(self(), :random_message)
-      send(self(), {:"$gen_cast", {:rejoin_required, :unknown_member_id, 5}})
+      Enum.each(
+        [{:rejoin_required, :illegal_generation, 1}, {:rejoin_required, :unknown_member_id, 5}],
+        &GenServer.cast(manager, &1)
+      )
 
-      assert Manager.drain_for_test(5) == 2
+      :sys.resume(manager)
 
-      assert_received {:"$gen_cast", {:other_event, :foo}}
-      assert_received :random_message
-    end
-
-    test "drains mixed fatal reasons at the same generation" do
-      reasons = [:illegal_generation, :unknown_member_id]
-
-      Enum.each(reasons, fn r ->
-        send(self(), {:"$gen_cast", {:rejoin_required, r, 5}})
-      end)
-
-      assert Manager.drain_for_test(5) == 2
-    end
-
-    test "default arg (nil) still drains legacy 2-tuple form" do
-      send(self(), {:"$gen_cast", {:rejoin_required, :illegal_generation}})
-      assert Manager.drain_for_test() == 1
-    end
+      assert settled_rebalances(manager) == 1
+      stop_safely(manager)
+    end)
   end
 end

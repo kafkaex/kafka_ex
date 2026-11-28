@@ -694,6 +694,94 @@ defmodule KafkaEx.Consumer.GenConsumerMembershipTest do
     end
   end
 
+  describe "commit errors without a member epoch (classic)" do
+    for error <- [:illegal_generation, :unknown_member_id] do
+      test "#{inspect(error)} asks the manager to rejoin with the stale generation and stops" do
+        error = unquote(error)
+        {:ok, manager} = FakeManager.start_link(self())
+
+        log =
+          capture_log(fn ->
+            {_client, pid} =
+              start_consumer([member_id: "m", generation_id: 7, group_manager_pid: manager], %{
+                offset_commit: {:error, error}
+              })
+
+            ref = Process.monitor(pid)
+            assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:rejoin_required, ^error}}}, 2_000
+          end)
+
+        assert_receive {:manager_received, {:rejoin_required, ^error, 7}}
+        assert log =~ "stale_gen=7"
+      end
+    end
+
+    test "a fatal error without a group manager stops without a cast" do
+      log =
+        capture_log(fn ->
+          {_client, pid} =
+            start_consumer([member_id: "m", generation_id: 7], %{offset_commit: {:error, :illegal_generation}})
+
+          ref = Process.monitor(pid)
+          assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:rejoin_required, :illegal_generation}}}, 2_000
+        end)
+
+      assert log =~ "no group_manager_pid"
+    end
+
+    test "a fatal error with a dead group manager still stops cleanly" do
+      {:ok, manager} = FakeManager.start_link(self())
+      GenServer.stop(manager)
+
+      capture_log(fn ->
+        {_client, pid} =
+          start_consumer([member_id: "m", generation_id: 7, group_manager_pid: manager], %{
+            offset_commit: {:error, :illegal_generation}
+          })
+
+        ref = Process.monitor(pid)
+        assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:rejoin_required, :illegal_generation}}}, 2_000
+      end)
+    end
+
+    test ":fenced_instance_id stops as terminal, without a rejoin" do
+      {:ok, manager} = FakeManager.start_link(self())
+
+      log =
+        capture_log(fn ->
+          {_client, pid} =
+            start_consumer([member_id: "m", generation_id: 7, group_manager_pid: manager], %{
+              offset_commit: {:error, :fenced_instance_id}
+            })
+
+          ref = Process.monitor(pid)
+          assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:terminal_error, :fenced_instance_id}}}, 2_000
+        end)
+
+      refute_receive {:manager_received, _}, 50
+      assert log =~ "another member owns"
+    end
+
+    test "a transient error keeps the consumer running without a rejoin" do
+      {:ok, manager} = FakeManager.start_link(self())
+
+      log =
+        capture_log(fn ->
+          {client, pid} =
+            start_consumer([member_id: "m", generation_id: 7, group_manager_pid: manager], %{
+              offset_commit: {:error, :coordinator_not_available}
+            })
+
+          # Three attempts fail, then the next consume cycle commits again.
+          wait_for_commits(client, 4, System.monotonic_time(:millisecond) + 5_000)
+          assert Process.alive?(pid)
+        end)
+
+      refute_received {:manager_received, _}
+      assert log =~ "Failed to commit offset"
+    end
+  end
+
   describe "commits with OffsetCommit pinned below v9" do
     test ":invalid_api_version stops the consumer as terminal, without a rejoin" do
       {:ok, manager} = FakeManager.start_link(self())

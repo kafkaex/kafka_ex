@@ -421,9 +421,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # survive the drain — they come from fresh GenConsumers on the new (or
   # later) generation whose commit genuinely failed and still need handling.
   defp drain_stale_rejoin_casts(count, nil) do
-    # No pre-rebalance generation to compare against — drain every rejoin
-    # cast we find. This is the init-state path where we haven't joined yet
-    # or for test seams passing nil.
+    # No pre-rebalance generation to compare against (not joined yet): drain every rejoin cast.
     receive do
       {:"$gen_cast", {:rejoin_required, _reason, _stale_gen}} ->
         drain_stale_rejoin_casts(count + 1, nil)
@@ -450,12 +448,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
       0 -> count
     end
   end
-
-  # Test seam. Drains the calling process's mailbox of :rejoin_required
-  # casts that match stale_gen (default nil, matches the legacy 2-tuple form).
-  @doc false
-  @spec drain_for_test(integer() | nil) :: non_neg_integer()
-  def drain_for_test(stale_gen \\ nil), do: drain_stale_rejoin_casts(0, stale_gen)
 
   ######################################################################
 
