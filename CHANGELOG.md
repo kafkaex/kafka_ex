@@ -135,6 +135,20 @@
   When the member stopped after an error, it sent LeaveGroup first and its consumers made their
   final commits afterwards, which the broker rejected, so the partitions' next owner processed
   those messages again. The member now stops its consumers first, then leaves the group.
+* **A classic consumer group stopped during a rebalance stops in time and leaves the group.** The
+  member ran JoinGroup and SyncGroup inside its own process and started and stopped its consumers
+  through the group's supervisor, so a stop that came during a rebalance waited the whole 25 s
+  shutdown and was killed before LeaveGroup; the partitions then waited `session_timeout` to move.
+  Join and sync now run in a linked helper process and the member owns its consumer supervisor,
+  so the stop is immediate and a member that already has a member id sends LeaveGroup (a member
+  still on its first join has none to leave with, as before). The member answers
+  `ConsumerGroup.generation_id/1` and the other queries during a rebalance, with the values of the
+  generation it is leaving, and the join-retry and SyncGroup-retry backoffs no longer block it. The
+  classic group's supervisor no longer has a `:consumer` child; a consumer supervisor that gives
+  up stops the member with `{:shutdown, {:consumer_supervisor_down, reason}}`.
+  LeaveGroup is best effort, as in brod: the member waits at most 1 s for its reply (it waited up
+  to the request budget), and its child `shutdown:` is its consumers' `:shutdown` plus that second
+  and a 5 s margin, never under the old 25 s, so a long consumer drain is not cut off.
 * **A KIP-848 group member killed while it shuts down no longer leaves its shutdown heartbeat
   running.** The process that keeps the member in the group while its consumers stop was not
   linked to the member, so a member killed in that window (e.g. after its shutdown timeout) left it

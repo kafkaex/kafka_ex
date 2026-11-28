@@ -134,6 +134,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup do
   use Supervisor
 
   alias KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager
+  alias KafkaEx.Consumer.ConsumerGroup.Manager
   alias KafkaEx.Consumer.ConsumerGroup.PartitionAssignment
   alias KafkaEx.Consumer.GenConsumer
 
@@ -284,12 +285,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup do
 
   @type options :: [option]
 
-  # Default timeout for the introspection calls into the Manager (generation_id/1,
-  # member_id/1, assignments/1, …). Raised above the old 5000 because the Manager
-  # performs JoinGroup/SyncGroup synchronously in its callback, so during a
-  # rebalance it can be busy for the join/sync window; a 5s query would exit with
-  # a call timeout. Callers can still pass an explicit timeout. (The deeper fix —
-  # a non-blocking Manager — is tracked as a follow-up; see UPGRADING.)
+  # Default timeout for the introspection calls into the Manager (generation_id/1, member_id/1, …).
   @manager_query_timeout 30_000
 
   @doc """
@@ -513,7 +509,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup do
     end
   end
 
-  # used by ConsumerGroup.Manager to set partition assignments
+  # Used by ConsumerProtocolManager to add its consumer supervisor.
   @doc false
   def start_consumer(
         pid,
@@ -543,18 +539,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup do
     end
   end
 
-  # used by ConsumerGroup to pause consumption during rebalance
-  @doc false
-  def stop_consumer(pid) do
-    case Supervisor.terminate_child(pid, :consumer) do
-      :ok ->
-        Supervisor.delete_child(pid, :consumer)
-
-      {:error, :not_found} ->
-        :ok
-    end
-  end
-
   @doc false
   def init({{gen_consumer_module, consumer_module}, group_name, topics, opts}) do
     {group_protocol, opts} = Keyword.pop(opts, :group_protocol, @default_group_protocol)
@@ -571,11 +555,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup do
           [ConsumerProtocolManager.child_spec(args)]
 
         :classic ->
-          # Give the Manager more than the default 5s shutdown so terminate/2 can send
-          # LeaveGroup on a graceful stop (LeaveGroup's per-attempt recv is up to
-          # :request_timeout). A stop that lands mid-rebalance can still exceed this —
-          # the full fix (non-blocking join) is a tracked follow-up; see UPGRADING.
-          [Supervisor.child_spec({KafkaEx.Consumer.ConsumerGroup.Manager, args}, shutdown: 25_000)]
+          [Supervisor.child_spec({Manager, args}, shutdown: Manager.shutdown_budget(opts))]
       end
 
     Supervisor.init(children,

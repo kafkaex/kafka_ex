@@ -68,9 +68,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerShutdownOrderTest do
   test "a manager that stops on its own stops its consumers before it leaves the group" do
     sup = start_group()
 
-    send(ConsumerGroup.get_manager_pid(sup), {:terminal_shutdown, :test})
+    manager = ConsumerGroup.get_manager_pid(sup)
+    ref = Process.monitor(manager)
+    send(manager, {:EXIT, :sys.get_state(manager).heartbeat_timer, {:shutdown, {:terminal, :test}}})
 
     assert_receive {:terminated, false}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^manager, {:shutdown, {:terminal, :test}}}, 5_000
   end
 
   test "a consumer group shutdown does not wait for the manager's shutdown timeout" do

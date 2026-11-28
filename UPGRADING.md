@@ -463,6 +463,9 @@ default 3s). Two consequences for that window:
     members, KIP-345, intentionally skip LeaveGroup anyway). Raise the group's
     child `shutdown:` if graceful mid-rebalance leave matters for your deploys.
 
+Since 1.3.0 the manager runs JoinGroup and SyncGroup in a linked helper process, so it answers these
+calls during a rebalance and a stop during a rebalance no longer waits for the join.
+
 ## Consumer-group defaults aligned with Kafka 3.0
 
 Two consumer-group defaults now match the Apache Kafka 3.0+ consumer:

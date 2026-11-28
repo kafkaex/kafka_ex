@@ -77,10 +77,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   alias KafkaEx.API, as: KafkaExAPI
   alias KafkaEx.Client
   alias KafkaEx.Config
-  alias KafkaEx.Consumer.ConsumerGroup
   alias KafkaEx.Consumer.ConsumerGroup.Assignment
   alias KafkaEx.Consumer.ConsumerGroup.Heartbeat
   alias KafkaEx.Consumer.ConsumerGroup.PartitionAssignment
+  alias KafkaEx.Consumer.GenConsumer
   alias KafkaEx.Messages.ApiVersions
   alias KafkaEx.Support.Retry
   alias KafkaEx.Telemetry
@@ -89,7 +89,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   defmodule State do
     @moduledoc false
     defstruct [
-      :supervisor_pid,
       :client,
       :heartbeat_interval,
       :session_timeout,
@@ -115,12 +114,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
       :crash_rejoin_max_restarts,
       :crash_rejoin_window_ms,
       :group_instance_id,
+      :joiner,
       sync_failures: 0,
       heartbeat_crash_times: []
     ]
 
     @type t :: %__MODULE__{
-            supervisor_pid: pid(),
             client: pid(),
             heartbeat_interval: pos_integer(),
             session_timeout: pos_integer(),
@@ -146,6 +145,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
             crash_rejoin_max_restarts: non_neg_integer() | :infinity | nil,
             crash_rejoin_window_ms: non_neg_integer() | nil,
             group_instance_id: binary() | nil,
+            joiner: pid() | nil,
             sync_failures: non_neg_integer(),
             heartbeat_crash_times: [integer()]
           }
@@ -192,6 +192,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # kill burst — a wider window accumulates more crashes and trips more eagerly.
   @crash_rejoin_max_restarts 10
   @crash_rejoin_window_ms 60_000
+
+  # Best effort, as brod: a coordinator that does not answer LeaveGroup must not hold the stop.
+  @leave_timeout 1_000
+  @min_shutdown 25_000
+  @default_consumer_shutdown 5_000
+  @shutdown_margin 5_000
 
   defp get_with_default(opts, key, default) do
     Keyword.get(opts, key, Application.get_env(:kafka_ex, key, default))
@@ -245,8 +251,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
     partition_assignment_callback =
       Keyword.get(opts, :partition_assignment_callback, &PartitionAssignment.round_robin/2)
 
-    supervisor_pid = Keyword.fetch!(opts, :supervisor_pid)
-
     consumer_opts =
       Keyword.drop(opts, [
         :supervisor_pid,
@@ -280,7 +284,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
         maybe_warn_static_membership_unsupported(client, group_instance_id)
 
         state = %State{
-          supervisor_pid: supervisor_pid,
           client: client,
           heartbeat_interval: heartbeat_interval,
           session_timeout: session_timeout,
@@ -344,14 +347,14 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
     {:reply, state.group_name, state}
   end
 
+  # Already rejoining: its consumers are stopped, so the cast is from the generation being replaced.
+  def handle_cast({:rejoin_required, _reason, _stale_gen}, %State{joiner: joiner} = state) when is_pid(joiner) do
+    {:noreply, state}
+  end
+
   # Triggered by GenConsumer when OffsetCommit returns a fatal rejoin-required
   # error (:illegal_generation, :unknown_member_id).
   # Runs the same path as a heartbeat-driven rebalance.
-  #
-  # The cast carries the stale generation_id the consumer saw. This lets us
-  # distinguish "stale" duplicates (same generation as ours before the
-  # rebalance) from "fresh" casts (consumers on a NEW generation that failed)
-  # — see drain_stale_rejoin_casts/2.
   #
   # Per Java/librdkafka/brod: on :unknown_member_id the broker has explicitly
   # forgotten us, so we must reset member_id before rejoining so the broker
@@ -367,20 +370,11 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
         "initiating rebalance."
     )
 
-    pre_rebalance_gen = state.generation_id
     state = reset_generation(state, reason)
-    {:ok, new_state} = rebalance(state, {:commit_fatal, reason})
-    dropped = drain_stale_rejoin_casts(0, pre_rebalance_gen)
-
-    if dropped > 0 do
-      Logger.info("Coalesced #{dropped} stale :rejoin_required cast(s) after rebalance.")
-    end
-
-    {:noreply, new_state}
+    {:noreply, rebalance(state, {:commit_fatal, reason})}
   end
 
-  # Legacy 2-tuple form (pre-B5 external callers). Treat as stale_gen=nil,
-  # which only drains casts matching the pre-rebalance generation.
+  # Legacy 2-tuple form (pre-B5 external callers).
   def handle_cast({:rejoin_required, reason}, %State{} = state) do
     handle_cast({:rejoin_required, reason, nil}, state)
   end
@@ -409,60 +403,20 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
     if Retry.commit_fatal_error?(reason), do: %State{state | generation_id: nil}, else: state
   end
 
-  # Drain casts identifiable as stale:
-  #   * Tagged with any generation <= pre_rebalance_gen (stale — from this
-  #     rebalance cycle OR from even-older leaked consumers that outlived a
-  #     prior rebalance's stop_consumer for any reason).
-  #   * Tagged with nil (sender couldn't read its generation — treat as stale
-  #     rather than trigger yet another rebalance).
-  #   * Legacy 2-tuple form (pre-BUG-1 senders — treat as stale).
-  #
-  # Casts tagged with a generation STRICTLY GREATER than pre_rebalance_gen
-  # survive the drain — they come from fresh GenConsumers on the new (or
-  # later) generation whose commit genuinely failed and still need handling.
-  defp drain_stale_rejoin_casts(count, nil) do
-    # No pre-rebalance generation to compare against (not joined yet): drain every rejoin cast.
-    receive do
-      {:"$gen_cast", {:rejoin_required, _reason, _stale_gen}} ->
-        drain_stale_rejoin_casts(count + 1, nil)
-
-      {:"$gen_cast", {:rejoin_required, _reason}} ->
-        drain_stale_rejoin_casts(count + 1, nil)
-    after
-      0 -> count
-    end
-  end
-
-  defp drain_stale_rejoin_casts(count, pre_rebalance_gen) when is_integer(pre_rebalance_gen) do
-    receive do
-      {:"$gen_cast", {:rejoin_required, _reason, stale_gen}}
-      when is_integer(stale_gen) and stale_gen <= pre_rebalance_gen ->
-        drain_stale_rejoin_casts(count + 1, pre_rebalance_gen)
-
-      {:"$gen_cast", {:rejoin_required, _reason, nil}} ->
-        drain_stale_rejoin_casts(count + 1, pre_rebalance_gen)
-
-      {:"$gen_cast", {:rejoin_required, _reason}} ->
-        drain_stale_rejoin_casts(count + 1, pre_rebalance_gen)
-    after
-      0 -> count
-    end
-  end
-
   ######################################################################
 
   # If `member_id` and `generation_id` aren't set, we haven't yet joined the
   # group. `member_id` and `generation_id` are initialized by
   # `JoinGroupResponse`.
-  def handle_info(:timeout, %State{generation_id: nil, member_id: nil} = state) do
-    {:ok, new_state} = join(state)
-    {:noreply, new_state}
+  def handle_info(:timeout, %State{generation_id: nil, member_id: nil} = state), do: {:noreply, start_join(state)}
+
+  def handle_info({:joined, joiner, result}, %State{joiner: joiner} = state) do
+    joined(result, %State{state | joiner: nil})
   end
 
   # If the heartbeat gets an error, we need to rebalance.
   def handle_info({:EXIT, timer, {:shutdown, :rebalance}}, %State{heartbeat_timer: timer} = state) do
-    {:ok, state} = rebalance(state, :heartbeat_timeout)
-    {:noreply, state}
+    {:noreply, rebalance(state, :heartbeat_timeout)}
   end
 
   # The heartbeat hit a "rejoin now, with identity reset" signal:
@@ -473,8 +427,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   def handle_info({:EXIT, timer, {:shutdown, {:rejoin, reason}}}, %State{heartbeat_timer: timer} = state) do
     Logger.warning("Heartbeat signalled rejoin (#{inspect(reason)}), resetting identity and rejoining group")
     state = reset_generation(state, reason)
-    {:ok, state} = rebalance(state, {:heartbeat_rejoin, reason})
-    {:noreply, state}
+    {:noreply, rebalance(state, {:heartbeat_rejoin, reason})}
   end
 
   # Terminal heartbeat error (fenced instance id, group-auth, or a code-defect
@@ -491,8 +444,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   def handle_info({:EXIT, timer, {:shutdown, {:error, reason}}}, %State{heartbeat_timer: timer} = state) do
     if Retry.consumer_group_recoverable?(reason) do
       Logger.warning("Heartbeat failed with #{inspect(reason)}, attempting to rejoin group")
-      {:ok, new_state} = rebalance(state, {:heartbeat_error, reason})
-      {:noreply, new_state}
+      {:noreply, rebalance(state, {:heartbeat_error, reason})}
     else
       Logger.error("Heartbeat failed with unrecoverable error: #{inspect(reason)}")
       {:stop, {:shutdown, {:error, reason}}, state}
@@ -505,6 +457,16 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   def handle_info({:EXIT, pid, reason}, %State{client: pid} = state) do
     Logger.error("Manager's Kafka client died unexpectedly: #{inspect(reason)}")
     {:stop, {:shutdown, {:client_died, reason}}, state}
+  end
+
+  # The joiner exited instead of reporting: the member stops as it did when join ran in this process.
+  def handle_info({:EXIT, joiner, reason}, %State{joiner: joiner} = state) do
+    {:stop, reason, %State{state | joiner: nil}}
+  end
+
+  # The consumer supervisor gave up on a consumer: the member stops, as when the group supervisor owned it.
+  def handle_info({:EXIT, pid, reason}, %State{consumer_supervisor_pid: pid} = state) do
+    {:stop, {:shutdown, {:consumer_supervisor_down, reason}}, state}
   end
 
   # Stale heartbeat-timer EXITs: the timer already signalled us once (and we
@@ -548,26 +510,16 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
         )
 
         Logger.warning("Heartbeat exited abnormally (#{inspect(reason)}); rejoining group")
-        maybe_crash_rejoin_jitter(state)
-        {:ok, state} = rebalance(state, {:heartbeat_crash, reason})
-        {:noreply, state}
+        {:noreply, rebalance(state, {:heartbeat_crash, reason}, crash_rejoin_jitter(state))}
     end
   end
 
   # Catch-all so no {:EXIT, _, _} ever FunctionClauseErrors the Manager (which
-  # max_restarts: 0 would turn into a no-restart teardown). The only live source
-  # is a stale heartbeat we already replaced — drop it.
+  # max_restarts: 0 would turn into a no-restart teardown): a replaced heartbeat,
+  # a consumer supervisor this process stopped, a joiner it killed.
   def handle_info({:EXIT, pid, reason}, %State{} = state) do
-    Logger.debug("Manager dropping abnormal :EXIT from non-current linked pid #{inspect(pid)}: #{inspect(reason)}")
+    Logger.debug("Manager dropping :EXIT from non-current linked pid #{inspect(pid)}: #{inspect(reason)}")
     {:noreply, state}
-  end
-
-  # Deferred terminal stop requested from inside the synchronous join/sync call
-  # chain, which can't return {:stop, _, _} directly. handle_sync_error/3 sends
-  # this on a terminal SyncGroup error (:fenced_instance_id) so the member stops
-  # cleanly without rejoining.
-  def handle_info({:terminal_shutdown, reason}, %State{} = state) do
-    stop_terminal(state, reason)
   end
 
   # When terminating, inform the group coordinator that this member is leaving
@@ -575,13 +527,15 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # timeout.
   def terminate(reason, %State{generation_id: nil, member_id: nil} = state) do
     emit_termination_telemetry(reason, state)
+    stop_joiner(state)
     Process.unlink(state.client)
     GenServer.stop(state.client, :normal)
   end
 
   def terminate(reason, %State{} = state) do
     emit_termination_telemetry(reason, state)
-    stop_live_consumer(state)
+    stop_joiner(state)
+    stop_consumer(state)
 
     if is_nil(state.group_instance_id) do
       {:ok, _state} = leave(state)
@@ -760,27 +714,21 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
     case KafkaExAPI.sync_group(client, group_name, generation_id, member_id, opts) do
       {:ok, sync_response} ->
-        # A successful sync clears the consecutive-recoverable-failure counter.
-        state = %State{state | sync_failures: 0}
-        {:ok, state} = start_heartbeat_timer(state)
-        {:ok, state} = stop_consumer(state)
-        consumer_assignments = Assignment.from_sync_response(sync_response.partition_assignments)
-        start_consumer(state, consumer_assignments)
+        {:ok, %State{state | sync_failures: 0}, Assignment.from_sync_response(sync_response.partition_assignments)}
 
       {:error, :rebalance_in_progress} ->
-        rebalance(state, :rebalance_in_progress)
+        rejoin(state, :rebalance_in_progress)
 
       {:error, reason} ->
         handle_sync_error(state, group_name, reason)
     end
   end
 
-  defp handle_sync_error(%State{} = state, group_name, reason)
+  defp handle_sync_error(%State{}, group_name, reason)
        when reason in [:fenced_instance_id, :group_authorization_failed] do
     Logger.error("SyncGroup for #{inspect(group_name)} returned terminal #{inspect(reason)}; stopping without rejoin")
 
-    send(self(), {:terminal_shutdown, reason})
-    {:ok, state}
+    {:terminal, reason}
   end
 
   defp handle_sync_error(%State{} = state, group_name, reason) do
@@ -804,7 +752,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
         :timer.sleep(state.sync_retry_backoff_ms)
         state = reset_generation(state, reason)
-        rebalance(%State{state | sync_failures: attempt}, {:sync_error, reason})
+        rejoin(%State{state | sync_failures: attempt}, {:sync_error, reason})
     end
   end
 
@@ -813,8 +761,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # session timeout to expire. Leaving a group triggers a rebalance for the
   # remaining group members.
   defp leave(%State{client: client, group_name: group_name, member_id: member_id} = state) do
-    case KafkaExAPI.leave_group(client, group_name, member_id) do
-      {:ok, %KafkaEx.Messages.LeaveGroup{}} ->
+    case Client.request(client, {:leave_group, group_name, member_id, []}, @leave_timeout) do
+      {:ok, _} ->
         Logger.debug("Left consumer group #{group_name}")
 
       {:error, reason} ->
@@ -828,29 +776,71 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # the group with `JoinGroupRequest` (see join/1). To keep the state
   # synchronized during the join/sync phase, each member pauses its consumers
   # and commits its offsets before rejoining the group.
-  defp rebalance(%State{} = state, reason) do
-    Telemetry.emit_rebalance(
-      state.group_name,
-      state.member_id || "",
-      state.generation_id,
-      reason
-    )
-
+  defp rebalance(%State{} = state, reason, delay \\ 0) do
+    emit_rebalance(state, reason)
     {:ok, state} = stop_heartbeat_timer(state)
     {:ok, state} = stop_consumer(state)
+    start_join(state, delay)
+  end
+
+  # In the joiner: the manager stopped the heartbeat and the consumers before it started the join.
+  defp rejoin(%State{} = state, reason) do
+    emit_rebalance(state, reason)
     join(state)
   end
+
+  defp emit_rebalance(%State{} = state, reason) do
+    Telemetry.emit_rebalance(state.group_name, state.member_id || "", state.generation_id, reason)
+  end
+
+  # Join and sync run in a linked process, so the manager keeps answering calls and its supervisor's exit signal.
+  defp start_join(%State{} = state, delay \\ 0) do
+    manager = self()
+
+    joiner =
+      spawn_link(fn ->
+        Process.sleep(delay)
+        send(manager, {:joined, self(), join_and_sync(state)})
+      end)
+
+    %State{state | joiner: joiner}
+  end
+
+  defp join_and_sync(state) do
+    join(state)
+  rescue
+    exception -> {:raised, exception, __STACKTRACE__}
+  end
+
+  defp joined({:ok, %State{} = joined, assignments}, %State{} = state) do
+    state = %State{
+      state
+      | member_id: joined.member_id,
+        leader_id: joined.leader_id,
+        generation_id: joined.generation_id
+    }
+
+    {:ok, state} = start_heartbeat_timer(state)
+    {:ok, state} = start_consumer(state, assignments)
+    {:noreply, state}
+  end
+
+  defp joined({:terminal, reason}, state), do: stop_terminal(state, reason)
+
+  defp joined({:raised, exception, stacktrace}, _state), do: reraise(exception, stacktrace)
+
+  defp stop_joiner(%State{joiner: joiner}) when is_pid(joiner), do: Process.exit(joiner, :kill)
+  defp stop_joiner(_state), do: :ok
 
   defp stop_terminal(%State{} = state, reason) do
     {:stop, {:shutdown, {:terminal, reason}}, state}
   end
 
-  defp maybe_crash_rejoin_jitter(%State{crash_rejoin_max_jitter_ms: max})
-       when is_integer(max) and max > 0 do
-    :timer.sleep(:rand.uniform(max))
+  defp crash_rejoin_jitter(%State{crash_rejoin_max_jitter_ms: max}) when is_integer(max) and max > 0 do
+    :rand.uniform(max)
   end
 
-  defp maybe_crash_rejoin_jitter(%State{}), do: :ok
+  defp crash_rejoin_jitter(%State{}), do: 0
 
   # Sliding-window restart intensity: keep crash timestamps within the window,
   # trip terminal once they exceed the budget (current crash included). The
@@ -900,44 +890,51 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
   ### Consumer Management
 
-  defp start_consumer(
-         %State{
-           consumer_module: consumer_module,
-           gen_consumer_module: gen_consumer_module,
-           consumer_opts: consumer_opts,
-           group_name: group_name,
-           member_id: member_id,
-           generation_id: generation_id,
-           supervisor_pid: pid
-         } = state,
-         assignments
-       ) do
+  defp start_consumer(%State{} = state, assignments) do
     consumer_opts =
-      Keyword.merge(consumer_opts,
-        generation_id: generation_id,
-        member_id: member_id,
+      Keyword.merge(state.consumer_opts,
+        generation_id: state.generation_id,
+        member_id: state.member_id,
         group_manager_pid: self()
       )
 
-    consumer_modules = {gen_consumer_module, consumer_module}
-    {:ok, supervisor_pid} = ConsumerGroup.start_consumer(pid, consumer_modules, group_name, assignments, consumer_opts)
-    state = %{state | assignments: assignments, consumer_supervisor_pid: supervisor_pid}
-    {:ok, state}
+    {:ok, supervisor_pid} =
+      GenConsumer.Supervisor.start_link(%{
+        gen_consumer_module: state.gen_consumer_module,
+        consumer_module: state.consumer_module,
+        group_name: state.group_name,
+        assignments: assignments,
+        opts: consumer_opts
+      })
+
+    {:ok, %State{state | assignments: assignments, consumer_supervisor_pid: supervisor_pid}}
   end
 
   # Stops consuming from the member's assigned partitions and commits offsets.
-  defp stop_consumer(%State{supervisor_pid: pid} = state) do
-    :ok = ConsumerGroup.stop_consumer(pid)
+  defp stop_consumer(%State{consumer_supervisor_pid: pid} = state) when is_pid(pid) do
+    try do
+      Supervisor.stop(pid, :shutdown)
+    catch
+      :exit, _ -> :ok
+    end
 
-    {:ok, state}
+    {:ok, %State{state | consumer_supervisor_pid: nil}}
   end
 
-  # A ConsumerGroup shutdown has stopped the consumers already and would deadlock on this call.
-  defp stop_live_consumer(%State{consumer_supervisor_pid: pid} = state) when is_pid(pid) do
-    if Process.alive?(pid), do: stop_consumer(state)
-  end
+  defp stop_consumer(state), do: {:ok, state}
 
-  defp stop_live_consumer(_state), do: :ok
+  @doc false
+  # The ConsumerGroup child shutdown: terminate/2 stops the consumers, then leaves the group.
+  @spec shutdown_budget(Keyword.t()) :: pos_integer()
+  def shutdown_budget(opts) do
+    consumer_shutdown =
+      case Keyword.get(opts, :shutdown) do
+        shutdown when is_integer(shutdown) and shutdown >= 0 -> shutdown
+        _ -> @default_consumer_shutdown
+      end
+
+    max(@min_shutdown, consumer_shutdown + @leave_timeout + @shutdown_margin)
+  end
 
   @doc false
   # The options of the Kafka client a group member starts: Config defaults for

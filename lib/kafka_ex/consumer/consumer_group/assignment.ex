@@ -20,8 +20,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Assignment do
   `UNKNOWN_TOPIC_OR_PARTITION` with exponential backoff (Java-client pattern);
   after `#{@max_topic_retries}` attempts it assigns whatever topics were found.
 
-  Runs synchronously in the `Manager` callback and `:timer.sleep`s between retries,
-  briefly blocking heartbeats/shutdown — removed by the non-blocking-Manager follow-up.
+  Runs in the `Manager`'s join process, so its retries do not block the `Manager`.
   """
   @spec assignable_partitions(pid(), [binary()], binary()) :: [{binary(), integer()}]
   def assignable_partitions(client, topics, group_name),

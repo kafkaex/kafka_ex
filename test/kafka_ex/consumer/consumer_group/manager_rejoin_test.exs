@@ -97,15 +97,15 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRejoinTest do
     end)
   end
 
-  test "a cast from a newer generation still triggers a rebalance", %{manager: manager} do
+  test "a cast from the consumers of the new generation triggers another rebalance", %{manager: manager} do
     capture_log(fn ->
-      cast_all(manager, [
-        {:rejoin_required, :illegal_generation, 1},
-        {:rejoin_required, :illegal_generation, 1},
-        {:rejoin_required, :unknown_member_id, 2}
-      ])
+      cast_all(manager, [{:rejoin_required, :illegal_generation, 1}, {:rejoin_required, :illegal_generation, 1}])
+      assert settled_rebalances(manager) == 1
+      await_generation(manager, 1)
 
-      assert settled_rebalances(manager) == 2
+      GenServer.cast(manager, {:rejoin_required, :unknown_member_id, 1})
+
+      assert settled_rebalances(manager) == 1
       stop_safely(manager)
     end)
   end
