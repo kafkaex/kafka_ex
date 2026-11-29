@@ -2,12 +2,12 @@ defmodule KafkaEx.Client.RequestBuilder do
   @moduledoc """
   Builds the request `KafkaEx.Client` sends for one API, at the version chosen for it.
   """
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
 
   require Logger
 
   alias KafkaEx.Client.State
   alias KafkaEx.Cluster.ClusterMetadata
+  alias KafkaEx.Protocol.KayrockProtocol
 
   # First OffsetCommit / OffsetFetch versions that identify topics by id (KIP-848).
   @offset_commit_topic_id_version 10
@@ -63,7 +63,7 @@ defmodule KafkaEx.Client.RequestBuilder do
     with :ok <- validate(api, opts),
          {:ok, version} <- get_api_version(state, api, opts),
          {:ok, version, fields} <- fields(api, version, opts, state) do
-      {:ok, @protocol.build_request(api, version, fields)}
+      {:ok, KayrockProtocol.build_request(api, version, fields)}
     end
   end
 

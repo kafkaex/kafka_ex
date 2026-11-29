@@ -11,6 +11,7 @@ defmodule KafkaEx.Client do
   """
 
   alias KafkaEx.Config
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Telemetry
 
   alias KafkaEx.Client.ConnectionRegistry
@@ -32,8 +33,6 @@ defmodule KafkaEx.Client do
   alias KafkaEx.Messages.RecordMetadata
   alias KafkaEx.Support.OptionalDeps
   alias KafkaEx.Support.Retry
-
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
 
   use GenServer
 
@@ -714,7 +713,7 @@ defmodule KafkaEx.Client do
         api: api,
         route: route,
         opts: opts,
-        parse: &@protocol.parse_response(api, &1),
+        parse: &KayrockProtocol.parse_response(api, &1),
         retryable?: &Retry.data_plane_retryable?/1,
         send_once?: &Retry.transport_timeout?/1,
         rediscover_coordinator?: false,
@@ -731,7 +730,7 @@ defmodule KafkaEx.Client do
   defp attach_store(%{api: api} = spec, context) when api in @topic_id_requests do
     %State{store: %{tid: tid}} = context
     resolver = topic_name_parse_opts(tid)
-    %{spec | store_tid: tid, parse: &@protocol.parse_response(api, &1, resolver)}
+    %{spec | store_tid: tid, parse: &KayrockProtocol.parse_response(api, &1, resolver)}
   end
 
   defp attach_store(spec, _context), do: spec
@@ -747,7 +746,7 @@ defmodule KafkaEx.Client do
 
   # A broker that is not the controller refuses every topic; a refusal of only some is the broker's per-topic answer.
   defp controller_answer(api, response) do
-    case @protocol.parse_response(api, response) do
+    case KayrockProtocol.parse_response(api, response) do
       {:ok, %{topic_results: [_ | _] = results}} = parsed ->
         if Enum.all?(results, &(&1.error == :not_controller)) do
           {:error, Error.build(:not_controller, %{})}
@@ -964,8 +963,8 @@ defmodule KafkaEx.Client do
   end
 
   defp metadata_with_topic_errors(response) do
-    with {:ok, metadata} <- @protocol.parse_response(:metadata, response) do
-      {:ok, {metadata, ResponseParser.metadata_topic_errors(response)}}
+    with {:ok, metadata} <- KayrockProtocol.parse_response(:metadata, response) do
+      {:ok, {metadata, KayrockProtocol.metadata_topic_errors(response)}}
     end
   end
 
@@ -1335,7 +1334,7 @@ defmodule KafkaEx.Client do
   end
 
   defp targets(%NodeSelector{strategy: :first_available} = selector, request, context) do
-    {operation, _version} = @protocol.request_info(request)
+    {operation, _version} = KayrockProtocol.request_info(request)
 
     case NodeSelector.connection_role(selector, operation) do
       :metadata -> metadata_candidates(context)
@@ -1395,7 +1394,7 @@ defmodule KafkaEx.Client do
 
   # Every candidate's connection is taken before the walk, as a store round takes the store's.
   defp first_response(request, built_by, selector, brokers, timeout, context) do
-    {operation, _version} = @protocol.request_info(request)
+    {operation, _version} = KayrockProtocol.request_info(request)
     role = NodeSelector.connection_role(selector, operation)
 
     walk =

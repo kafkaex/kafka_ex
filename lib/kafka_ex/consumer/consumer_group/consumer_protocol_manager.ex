@@ -223,6 +223,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
   alias KafkaEx.Messages.ApiVersions
   alias KafkaEx.Messages.ConsumerGroupHeartbeat
   alias KafkaEx.Messages.TopicPartitions
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Support.Retry
   alias KafkaEx.Telemetry
 
@@ -309,8 +310,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     @type t :: %__MODULE__{}
   end
 
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
-  @heartbeat_api_key @protocol.api_key(:consumer_group_heartbeat)
+  @heartbeat_api_key KayrockProtocol.api_key(:consumer_group_heartbeat)
   # The first ConsumerGroupHeartbeat version of a GA (Kafka 4.0+) broker.
   @min_heartbeat_version 1
   # Java AbstractHeartbeatRequestManager.CONSUMER_PROTOCOL_NOT_SUPPORTED_MSG,

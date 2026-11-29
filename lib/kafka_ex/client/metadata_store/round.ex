@@ -20,10 +20,9 @@ defmodule KafkaEx.Client.MetadataStore.Round do
   alias KafkaEx.Cluster.ClusterMetadata
   alias KafkaEx.Config
   alias KafkaEx.Messages.FindCoordinator
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Support.Retry
   alias KafkaEx.Telemetry
-
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
 
   @api_versions_max_retries 3
   @api_versions_retry_base_delay_ms 100
@@ -119,7 +118,7 @@ defmodule KafkaEx.Client.MetadataStore.Round do
   end
 
   defp parsed(spec, response, address, versions, attempts_left, walked) do
-    case @protocol.parse_response(:metadata, response) do
+    case KayrockProtocol.parse_response(:metadata, response) do
       {:ok, metadata} ->
         missing = MetadataLog.missing_topics(Keyword.get(spec.request_opts, :topics, []), metadata)
 
@@ -128,7 +127,7 @@ defmodule KafkaEx.Client.MetadataStore.Round do
           metadata(spec, attempts_left - 1)
         else
           unknown =
-            for {topic, :unknown_topic_or_partition} <- ResponseParser.metadata_topic_errors(response), do: topic
+            for {topic, :unknown_topic_or_partition} <- KayrockProtocol.metadata_topic_errors(response), do: topic
 
           {:ok, %{metadata: metadata, unknown: unknown, missing: missing, address: address, versions: versions}}
         end
@@ -445,7 +444,7 @@ defmodule KafkaEx.Client.MetadataStore.Round do
   # A rebuilt request keeps its dispatch's deadline, so the rebuild never opens a second reconnect window.
   @spec carrying(map(), struct()) :: ConnectionStateMachine.dispatch()
   def carrying(dispatch, request) do
-    info = @protocol.request_info(request)
+    info = KayrockProtocol.request_info(request)
     reply? = Map.get(request, :acks) != 0
     Map.merge(dispatch, %{request: request, info: info, reply?: reply?, long_poll: fetch_max_wait(info, request)})
   end
@@ -504,7 +503,7 @@ defmodule KafkaEx.Client.MetadataStore.Round do
   defp log_build_failure(_spec, _reason), do: Logger.error("Unable to build metadata request.")
 
   defp parse_coordinator(response, spec) do
-    case @protocol.parse_response(:find_coordinator, response) do
+    case KayrockProtocol.parse_response(:find_coordinator, response) do
       {:ok, %FindCoordinator{} = coordinator} ->
         coordinator
 

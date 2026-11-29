@@ -336,7 +336,7 @@ defmodule KafkaEx.Telemetry do
     * Metadata: Start metadata plus `%{kind: atom(), reason: term(), stacktrace: list()}`
   """
 
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
+  alias KafkaEx.Protocol.KayrockProtocol
 
   @request_start [:kafka_ex, :request, :start]
   @request_stop [:kafka_ex, :request, :stop]
@@ -564,7 +564,7 @@ defmodule KafkaEx.Telemetry do
   @doc false
   @spec request_metadata(struct(), map()) :: map()
   def request_metadata(request, broker_info) do
-    {operation, api_version} = @protocol.request_info(request)
+    {operation, api_version} = KayrockProtocol.request_info(request)
 
     %{
       operation: operation,

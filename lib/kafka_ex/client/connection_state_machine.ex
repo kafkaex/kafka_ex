@@ -28,10 +28,10 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
   alias KafkaEx.Client.State
   alias KafkaEx.Cluster.Broker
   alias KafkaEx.Network.NetworkClient
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Support.Retry
   alias KafkaEx.Telemetry
 
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
   @idle_jitter 0.2
   @max_correlation_id 2_147_483_647
   @reconnect_base_ms 100
@@ -392,18 +392,23 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
 
   defp exchange_api_versions(data, remaining) do
     {id, _data} = next_id(data)
-    request = %{@protocol.build_request(:api_versions, 0, []) | correlation_id: id, client_id: data.opts.client_id}
 
-    with :ok <- NetworkClient.write(data.socket, @protocol.serialize_request(request)),
+    request = %{
+      KayrockProtocol.build_request(:api_versions, 0, [])
+      | correlation_id: id,
+        client_id: data.opts.client_id
+    }
+
+    with :ok <- NetworkClient.write(data.socket, KayrockProtocol.serialize_request(request)),
          {:ok, frame} <- NetworkClient.read(data.socket, remaining) do
       parse_api_versions(frame, id, request)
     end
   end
 
   defp parse_api_versions(<<id::32-signed, _::binary>> = frame, id, request) do
-    {response, _rest} = @protocol.response_deserializer(request).(frame)
+    {response, _rest} = KayrockProtocol.response_deserializer(request).(frame)
 
-    case @protocol.parse_response(:api_versions, response) do
+    case KayrockProtocol.parse_response(:api_versions, response) do
       {:ok, api_versions} -> {:ok, State.api_version_ranges(api_versions)}
       {:error, error} -> {:error, error}
     end
@@ -537,7 +542,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
   defp version_refused?(dispatch, api_versions), do: not negotiated?(dispatch.info, api_versions)
 
   defp negotiated?({operation, version}, api_versions) do
-    in_range?(Map.get(api_versions, @protocol.api_key(operation)), version)
+    in_range?(Map.get(api_versions, KayrockProtocol.api_key(operation)), version)
   end
 
   defp in_range?({min, max}, version), do: version >= min and version <= max
@@ -563,7 +568,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
 
   # A request that cannot be encoded is the caller's fault, not the socket's: nothing is written or closed.
   defp serialize(request) do
-    {:ok, @protocol.serialize_request(request)}
+    {:ok, KayrockProtocol.serialize_request(request)}
   catch
     kind, reason -> {:exception, kind, reason, __STACKTRACE__}
   end

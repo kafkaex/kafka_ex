@@ -6,8 +6,7 @@ defmodule KafkaEx.Client.State do
   alias KafkaEx.Client.MetadataStore.MetadataTable
   alias KafkaEx.Cluster.ClusterMetadata
   alias KafkaEx.Messages.ApiVersions
-
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
+  alias KafkaEx.Protocol.KayrockProtocol
 
   defstruct(
     bootstrap_uris: [],
@@ -92,8 +91,8 @@ defmodule KafkaEx.Client.State do
   `{:error, :api_not_supported_by_broker}` when the broker does not report the API.
   """
   def max_supported_api_version(%__MODULE__{api_versions: api_versions}, api) when is_atom(api) do
-    api_key = @protocol.api_key(api)
-    max_kayrock_version = @protocol.max_supported_version(api)
+    api_key = KayrockProtocol.api_key(api)
+    max_kayrock_version = KayrockProtocol.max_supported_version(api)
 
     case Map.get(api_versions, api_key) do
       {_, vsn} -> {:ok, min(vsn, max_kayrock_version)}

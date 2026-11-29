@@ -132,6 +132,8 @@
   only called the protocol's `parse_response` (use `KafkaEx.Protocol.KayrockProtocol.parse_response/2,3`),
   and `KafkaEx.Client.RequestContext`.
 * `KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers.check_for_errors/1`, which nothing called, was removed.
+* The undocumented compile-time setting `config :kafka_ex, :protocol` was removed; the client always calls
+  `KafkaEx.Protocol.KayrockProtocol`.
 
 ### Deprecated
 
