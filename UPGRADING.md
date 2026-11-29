@@ -117,6 +117,14 @@ every commit instead of being sent it, so the `ConsumerGroup` option
 `:membership_update_timeout_ms` no longer does anything. It is still accepted;
 remove it from your configuration at your convenience.
 
+## A broker that refuses SASL authentication answers with the SASL error
+
+A request sent to one broker whose SASL authentication fails now ends with the
+broker's verdict, for example `{:error, :sasl_authentication_failed}`, or the
+client's own SASL configuration error, instead of `{:error, :no_broker}`. Retries are unchanged, and consumers and consumer
+groups ride it out as before. Code that matched `:no_broker` to detect wrong
+credentials should match the SASL error instead.
+
 # Upgrading to KafkaEx 1.2.0
 
 This section covers changes since the 1.1 release. The 1.0 → 1.1 changes are

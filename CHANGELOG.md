@@ -146,6 +146,15 @@
 
 ### Fixed
 
+* **A broker that refuses SASL authentication answers with the SASL error, not `:no_broker`.** A request sent
+  to one broker whose SASL authentication failed (wrong or revoked password, rejected token) ended with
+  `{:error, :no_broker}`. It now ends with the broker's verdict, such as `{:error, :sasl_authentication_failed}`,
+  or the client's own SASL configuration error, such as `{:error, :plain_requires_tls}`, as `usage-rules.md`
+  documents. Retries are unchanged: the SASL errors are retried wherever `:no_broker` was, so
+  consumers and consumer groups still ride out a refusal (for example during a credential rotation). A broker
+  that cannot be reached, a network failure during SASL and an unreachable token provider still give
+  `:no_broker`, and requests that try several brokers (metadata, ApiVersions, coordinator lookup) still give
+  `:no_broker` when every broker fails.
 * **`KafkaEx.API.metadata/2,3` no longer crashes its caller when a Metadata reply fails to convert.**
   The reply parser rescued the failure into a shape the client did not handle, so the caller's
   process crashed with `CaseClauseError`. That failure is now returned as

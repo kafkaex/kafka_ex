@@ -49,6 +49,34 @@ defmodule KafkaEx.Pins.SecurityPinTest do
     assert count(fake, :sasl_authenticate, 2) >= 1
   end
 
+  test "a request to a broker whose SASL fails returns the SASL error, not :no_broker" do
+    auth = AuthConfig.new(%{mechanism: :oauthbearer, mechanism_opts: %{token_provider: fn -> {:ok, "t"} end}})
+
+    {%{fake: fake, client: client}, _log} =
+      with_log(fn ->
+        start_pinned(
+          bootstrap: [9092, 9093],
+          client: [auth: auth],
+          connection: [reconnect_window: 200],
+          before_boot: fn fake ->
+            FakeTransport.respond(fake, :sasl_authenticate, fn request ->
+              if request.node_id == 2 do
+                %{error_code: @sasl_authentication_failed, error_message: "denied", auth_bytes: ""}
+              else
+                %{error_message: nil, auth_bytes: ""}
+              end
+            end)
+          end
+        )
+      end)
+
+    FakeTransport.respond(fake, :produce, produce_reply())
+
+    {result, _log} = with_log(fn -> API.produce(client, @topic, 1, [%{value: "v"}]) end)
+
+    assert result == {:error, :sasl_authentication_failed}
+  end
+
   test "PLAIN without TLS is refused before any request" do
     Process.flag(:trap_exit, true)
     %{fake: fake, host: host} = start_fake([{1, 9092}])

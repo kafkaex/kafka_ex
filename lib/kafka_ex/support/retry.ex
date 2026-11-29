@@ -197,10 +197,26 @@ defmodule KafkaEx.Support.Retry do
   def coordinator_error?(:coordinator_load_in_progress), do: true
   def coordinator_error?(_), do: false
 
+  @sasl_errors [
+    :sasl_authentication_failed,
+    :unsupported_sasl_mechanism,
+    :illegal_sasl_state,
+    :plain_requires_tls,
+    :missing_token_provider,
+    :invalid_token
+  ]
+
+  @doc """
+  Check if error is a SASL refusal: the broker's verdict or a client SASL config error.
+  """
+  @spec sasl_error?(term()) :: boolean()
+  def sasl_error?(error), do: error in @sasl_errors
+
   @doc """
   Check if error is a transient error that may resolve with retry.
 
-  Includes timeouts, parse errors, connection issues, and coordinator errors.
+  Includes timeouts, parse errors, connection issues, SASL refusals (`sasl_error?/1`) and
+  coordinator errors.
   """
   @spec transient_error?(error()) :: boolean()
   def transient_error?(:timeout), do: true
@@ -212,6 +228,8 @@ defmodule KafkaEx.Support.Retry do
   def transient_error?(:not_connected), do: true
   # Normalised non-atom socket reason (e.g. SSL {:tls_alert, _}); a broken connection is transient.
   def transient_error?(:transport_error), do: true
+  # A SASL refusal reached callers as :no_broker before 1.3.0; every loop still rides it out.
+  def transient_error?(error) when error in @sasl_errors, do: true
   def transient_error?(error), do: coordinator_error?(error)
 
   @doc """
@@ -238,6 +256,8 @@ defmodule KafkaEx.Support.Retry do
       when error in [:timeout, :closed, :no_broker, :not_connected, :econnreset, :transport_error],
       do: true
 
+  # A coordinator that refuses SASL was :no_broker before 1.3.0, so it is still re-discovered.
+  def coordinator_connection_error?(error) when error in @sasl_errors, do: true
   def coordinator_connection_error?(_), do: false
 
   @doc """
