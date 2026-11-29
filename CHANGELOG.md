@@ -90,8 +90,8 @@
 * **`KafkaEx.API.metadata/2,3` and `KafkaEx.API.api_versions/2` try the next broker.** Each call walks
   the known brokers in random order until one answers, instead of asking one random broker. A walk in which
   no broker answers is repeated, up to three attempts with the usual delays between them. When every
-  attempt fails after a broker was sent the request, the result is `{:error, :broker_failed}` (an
-  `%KafkaEx.Client.Error{error: :broker_failed}` from `metadata/2,3`) instead of the last broker's error.
+  attempt fails after a broker was sent the request, the result is `{:error, :broker_failed}` instead of
+  the last broker's error.
   A walk in which no broker was sent the request ends on `:no_broker`, and one in which every broker that
   was sent the request timed out ends on `:timeout`, as does one the deadline cuts short.
 * **`KafkaEx.API.create_topics/4` and `KafkaEx.API.delete_topics/4` follow a controller move.** When the
@@ -120,6 +120,13 @@
   filters and finds the last offset in one pass: for a 500-record response this step went from about 38,800 to
   10,700 reductions (121 to 37 µs) in a local measurement. Kayrock's wire decoding is not affected. The results
   are unchanged.
+
+* **`KafkaEx.API.describe_group/3`, `metadata/2,3` and `list_groups/2` return errors as a bare atom**, like every
+  other `KafkaEx.API` function: `{:error, :coordinator_not_available}`. Before, `describe_group/3` could return
+  `{:error, {group_id, atom}}` or `{:error, %KafkaEx.Client.Error{}}`, `metadata/2,3` returned
+  `{:error, %KafkaEx.Client.Error{}}` for broker and transport errors (with the unknown topics or topic ids in its
+  `metadata`), and `list_groups/2` returned `{:error, {:node_error, node_id, reason}}`. The unknown topics and the
+  failing broker are no longer part of the error.
 
 ### Removed
 
@@ -157,8 +164,7 @@
   `:no_broker` when every broker fails.
 * **`KafkaEx.API.metadata/2,3` no longer crashes its caller when a Metadata reply fails to convert.**
   The reply parser rescued the failure into a shape the client did not handle, so the caller's
-  process crashed with `CaseClauseError`. That failure is now returned as
-  `{:error, %KafkaEx.Client.Error{error: :parse_error}}`, as documented for metadata errors.
+  process crashed with `CaseClauseError`. That failure is now returned as `{:error, :parse_error}`.
 * **A classic consumer group member that stops on its own commits before it leaves the group.**
   When the member stopped after an error, it sent LeaveGroup first and its consumers made their
   final commits afterwards, which the broker rejected, so the partitions' next owner processed

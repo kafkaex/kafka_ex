@@ -215,6 +215,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   alias KafkaEx.API, as: KafkaExAPI
   alias KafkaEx.Client
+  alias KafkaEx.Client.RequestBudget
   alias KafkaEx.Cluster.ClusterMetadata
   alias KafkaEx.Config
   alias KafkaEx.Consumer.ConsumerGroup
@@ -1172,8 +1173,17 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   defp abort_lookup(state), do: state
 
+  # The client directly, not KafkaEx.API.metadata/2: the API's bare error atom drops which ids failed.
+  defp metadata_by_ids(client, ids) do
+    Client.request(
+      client,
+      {:metadata, nil, [topic_ids: ids], 1},
+      RequestBudget.call_budget(Config.request_timeout(), Client.retry_count())
+    )
+  end
+
   defp lookup_topic_names(client, ids) do
-    case KafkaExAPI.metadata(client, topic_ids: ids) do
+    case metadata_by_ids(client, ids) do
       {:ok, %ClusterMetadata{} = metadata} ->
         names_from(metadata, ids)
 
@@ -1182,8 +1192,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       # code: ask again for the others, whatever the code, so one
       # unauthorized topic does not keep the rest unnamed (and unconsumed).
       {:error, %{error: error, metadata: %{topic_ids: failed}}} when is_list(failed) ->
-        if error != :unknown_topic_id,
-          do: Logger.warning("Metadata lookup of #{length(failed)} topic id(s) failed with #{inspect(error)}")
+        if error != :unknown_topic_id do
+          Logger.warning("Metadata lookup of #{length(failed)} topic id(s) failed with #{inspect(error)}")
+        end
 
         case ids -- failed do
           [] -> %{}

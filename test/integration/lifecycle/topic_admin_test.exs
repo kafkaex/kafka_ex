@@ -7,7 +7,6 @@ defmodule KafkaEx.Integration.Lifecycle.TopicAdminTest do
 
   alias KafkaEx.Client
   alias KafkaEx.API
-  alias KafkaEx.Client.Error
   alias KafkaEx.Messages.CreateTopics
   alias KafkaEx.Messages.DeleteTopics
 
@@ -150,8 +149,7 @@ defmodule KafkaEx.Integration.Lifecycle.TopicAdminTest do
       assert %DeleteTopics{} = result
       assert DeleteTopics.success?(result)
 
-      assert {:error, %Error{error: :unknown_topic_or_partition, metadata: %{topics: [^topic_name]}}} =
-               wait_for_topic_unknown(client, topic_name)
+      assert {:error, :unknown_topic_or_partition} = wait_for_topic_unknown(client, topic_name)
     end
 
     test "deleting non-existent topic returns error", %{client: client} do

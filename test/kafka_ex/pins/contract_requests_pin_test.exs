@@ -1,7 +1,6 @@
 defmodule KafkaEx.Pins.ContractRequestsPinTest do
   use KafkaEx.TestSupport.PinCase, async: false
 
-  alias KafkaEx.Client.Error
   alias KafkaEx.Client.NodeSelector
   alias KafkaEx.Messages.ApiVersions
   alias KafkaEx.Messages.JoinGroup
@@ -117,7 +116,7 @@ defmodule KafkaEx.Pins.ContractRequestsPinTest do
 
       {{metadata, api_versions}, _log} = with_log(fn -> {API.metadata(client), API.api_versions(client)} end)
 
-      assert {:error, %Error{error: :broker_failed}} = metadata
+      assert metadata == {:error, :broker_failed}
       assert api_versions == {:error, :broker_failed}
       attempts = Client.retry_count()
       assert fake |> nodes(:metadata) |> Enum.drop(mark) |> Enum.frequencies() == %{1 => attempts, 2 => attempts}
@@ -129,7 +128,7 @@ defmodule KafkaEx.Pins.ContractRequestsPinTest do
 
       {result, _log} = with_log(fn -> API.metadata(client) end)
 
-      assert {:error, %Error{error: :timeout}} = result
+      assert result == {:error, :timeout}
     end
 
     test "a walk in which one broker timed out and another closed ends on :broker_failed", %{
@@ -141,7 +140,7 @@ defmodule KafkaEx.Pins.ContractRequestsPinTest do
 
       {result, _log} = with_log(fn -> API.metadata(client) end)
 
-      assert {:error, %Error{error: :broker_failed}} = result
+      assert result == {:error, :broker_failed}
     end
 
     test "find_coordinator/3 walks every broker on each attempt", %{fake: fake, client: client} do

@@ -137,6 +137,6 @@ defmodule KafkaEx.Pins.MetadataContractPinTest do
 
     {result, _log} = with_log(fn -> API.metadata(client) end)
 
-    assert {:error, %KafkaEx.Client.Error{error: :parse_error}} = result
+    assert result == {:error, :parse_error}
   end
 end

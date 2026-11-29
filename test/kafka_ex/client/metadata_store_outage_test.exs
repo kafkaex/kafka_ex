@@ -13,7 +13,7 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
 
     {{metadata, api_versions}, _log} = with_log(fn -> {API.metadata(client), API.api_versions(client)} end)
 
-    assert {:error, %Error{error: :timeout}} = metadata
+    assert {:error, :timeout} = metadata
     assert {:error, :timeout} = api_versions
     assert Process.alive?(client)
   end
@@ -91,7 +91,7 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
       end)
 
     :sys.resume(store)
-    assert {{:error, %Error{error: :timeout}}, {:error, :timeout}} = results
+    assert {{:error, :timeout}, {:error, :timeout}} = results
   end
 
   test "a cut budget still answers topics_metadata/3 for a cached topic from the cache" do
@@ -185,7 +185,7 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
     :sys.resume(store)
     assert view == {:error, :timeout}
     # A Metadata request walks the brokers the store lists, which it does only when it answers.
-    assert {:error, %Error{error: :timeout}} = refreshed
+    assert refreshed == {:error, :timeout}
   end
 
   test "with the store gone, cluster_metadata/1, metadata/2 and list_groups/2 answer :timeout at the deadline" do
@@ -198,7 +198,7 @@ defmodule KafkaEx.Client.MetadataStoreOutageTest do
       with_log(fn -> {API.cluster_metadata(client), API.metadata(client), API.list_groups(client)} end)
 
     assert view == {:error, :timeout}
-    assert {:error, %Error{error: :timeout}} = refreshed
+    assert refreshed == {:error, :timeout}
     assert groups == {:error, :timeout}
   end
 

@@ -85,8 +85,6 @@ defmodule KafkaEx.API do
   @type offset_val :: KafkaEx.Support.Types.offset()
   @type timestamp_request :: KafkaEx.Support.Types.timestamp_request()
   @type error_atom :: atom
-  @typedoc "`metadata/2,3` errors: an atom for invalid options, a `KafkaEx.Client.Error` from the broker or network."
-  @type metadata_error :: error_atom | KafkaEx.Client.Error.t()
   @type client :: GenServer.server()
   @type correlation_id :: non_neg_integer
   @type opts :: Keyword.t()
@@ -423,9 +421,10 @@ defmodule KafkaEx.API do
       partitions = [%{partition_num: 0, timestamp: :latest}]
       {:ok, offsets} = KafkaEx.API.list_offsets(client, [{"my-topic", partitions}])
   """
-  @spec list_offsets(client, [{topic_name, [partition_offset_request]}]) :: {:ok, list(Offset.t())} | {:error, any}
+  @spec list_offsets(client, [{topic_name, [partition_offset_request]}]) ::
+          {:ok, list(Offset.t())} | {:error, error_atom}
   @spec list_offsets(client, [{topic_name, [partition_offset_request]}], opts) ::
-          {:ok, list(Offset.t())} | {:error, any}
+          {:ok, list(Offset.t())} | {:error, error_atom}
   def list_offsets(client, [{topic, [partition_request]}], opts \\ []) do
     client
     |> call_client(&{:list_offsets, [{topic, [partition_request]}], &1}, opts, generic_call_budget())
@@ -503,18 +502,15 @@ defmodule KafkaEx.API do
       by name. Needs Metadata v12+ (Kafka 3.1+); with an older negotiated
       version the call returns `{:error, :api_version_no_supported}`. If any
       id is unknown to the broker the call returns
-      `{:error, %KafkaEx.Client.Error{error: :unknown_topic_id, metadata: %{topic_ids: unknown_ids}}}`
-      rather than metadata without those topics. Ids are reported on
+      `{:error, :unknown_topic_id}` rather than metadata without those topics. Ids are reported on
       `KafkaEx.Cluster.Topic.topic_id` (Metadata v10+) and can be mapped back
       with `KafkaEx.Cluster.ClusterMetadata.topic_name_by_id/2`.
 
   ## Errors
 
-  Invalid options are returned as an atom (`:invalid_topic_ids`,
-  `:mixed_topic_names_and_ids`, `:api_version_no_supported`, ...). Broker and
-  transport errors are returned as a `%KafkaEx.Client.Error{}` whose `error`
-  is the error atom and whose `metadata` carries the details (for example
-  the unknown `topic_ids`).
+  Every error is an atom: invalid options (`:invalid_topic_ids`,
+  `:mixed_topic_names_and_ids`, `:api_version_no_supported`, ...) as well as
+  broker and transport errors.
 
   ## Examples
 
@@ -523,8 +519,8 @@ defmodule KafkaEx.API do
       {:ok, metadata} = KafkaEx.API.metadata(client, ["orders"])
       {:ok, metadata} = KafkaEx.API.metadata(client, topic_ids: [topic_id])
   """
-  @spec metadata(client) :: {:ok, ClusterMetadata.t()} | {:error, metadata_error}
-  @spec metadata(client, [topic_name] | opts) :: {:ok, ClusterMetadata.t()} | {:error, metadata_error}
+  @spec metadata(client) :: {:ok, ClusterMetadata.t()} | {:error, error_atom}
+  @spec metadata(client, [topic_name] | opts) :: {:ok, ClusterMetadata.t()} | {:error, error_atom}
   def metadata(client, topics_or_opts \\ [])
 
   def metadata(client, [topic | _] = topics) when is_binary(topic), do: metadata(client, topics, [])
@@ -532,10 +528,9 @@ defmodule KafkaEx.API do
   def metadata(client, opts) do
     api_version = Keyword.get(opts, :api_version, 1)
 
-    case call_client(client, &{:metadata, nil, &1, api_version}, opts, generic_call_budget()) do
-      {:ok, cluster_metadata} -> {:ok, cluster_metadata}
-      {:error, error} -> {:error, error}
-    end
+    client
+    |> call_client(&{:metadata, nil, &1, api_version}, opts, generic_call_budget())
+    |> normalize_reply()
   end
 
   @doc """
@@ -545,22 +540,20 @@ defmodule KafkaEx.API do
   This is more efficient than fetching all topics if you only need information
   about a subset of topics. Errors are returned as for `metadata/2`. If the
   broker does not know a named topic, the call returns
-  `{:error, %KafkaEx.Client.Error{error: :unknown_topic_or_partition, metadata: %{topics: unknown}}}`;
-  the topics it did return are still cached.
+  `{:error, :unknown_topic_or_partition}`; the topics it did return are still cached.
 
   ## Examples
 
       {:ok, metadata} = KafkaEx.API.metadata(client, ["topic1", "topic2"], [])
   """
-  @spec metadata(client, [topic_name] | nil, opts) :: {:ok, ClusterMetadata.t()} | {:error, metadata_error}
+  @spec metadata(client, [topic_name] | nil, opts) :: {:ok, ClusterMetadata.t()} | {:error, error_atom}
   def metadata(client, topics, opts) when is_list(topics) or is_nil(topics) do
     api_version = Keyword.get(opts, :api_version, 1)
     request_opts = Keyword.put(opts, :topics, topics)
 
-    case call_client(client, &{:metadata, topics, &1, api_version}, request_opts, generic_call_budget()) do
-      {:ok, cluster_metadata} -> {:ok, cluster_metadata}
-      {:error, error} -> {:error, error}
-    end
+    client
+    |> call_client(&{:metadata, topics, &1, api_version}, request_opts, generic_call_budget())
+    |> normalize_reply()
   end
 
   @doc """
@@ -615,12 +608,14 @@ defmodule KafkaEx.API do
 
       {:ok, description} = KafkaEx.API.describe_group(client, "my-group")
   """
-  @spec describe_group(client, consumer_group_name) :: {:ok, ConsumerGroupDescription.t()} | {:error, any}
-  @spec describe_group(client, consumer_group_name, opts) :: {:ok, ConsumerGroupDescription.t()} | {:error, any}
+  @spec describe_group(client, consumer_group_name) :: {:ok, ConsumerGroupDescription.t()} | {:error, error_atom}
+  @spec describe_group(client, consumer_group_name, opts) ::
+          {:ok, ConsumerGroupDescription.t()} | {:error, error_atom}
   def describe_group(client, consumer_group_name, opts \\ []) do
     case call_client(client, &{:describe_groups, [consumer_group_name], &1}, opts, generic_call_budget()) do
       {:ok, [group]} -> {:ok, group}
-      {:error, error} -> {:error, error}
+      {:error, {_group_id, error_atom}} when is_atom(error_atom) -> {:error, error_atom}
+      {:error, error} -> normalize_reply({:error, error})
     end
   end
 
@@ -633,7 +628,7 @@ defmodule KafkaEx.API do
   merged list needs no de-duplication.
 
   This is all-or-nothing: if any broker is unreachable or returns an error, the
-  call returns `{:error, {:node_error, node_id, reason}}` rather than a silently
+  call returns that error, `{:error, reason}`, rather than a silently
   partial list. Returns `{:error, :no_brokers_available}` if the client knows of
   no brokers, and the error of `cluster_metadata/1` if it fails.
 
@@ -643,10 +638,10 @@ defmodule KafkaEx.API do
   """
   @spec list_groups(client) ::
           {:ok, [ConsumerGroupListing.t()]}
-          | {:error, {:node_error, node_id, term} | :no_brokers_available | :timeout}
+          | {:error, error_atom}
   @spec list_groups(client, opts) ::
           {:ok, [ConsumerGroupListing.t()]}
-          | {:error, {:node_error, node_id, term} | :no_brokers_available | :timeout}
+          | {:error, error_atom}
   def list_groups(client, opts \\ []) do
     with {:ok, %ClusterMetadata{} = cluster_metadata} <- cluster_metadata(client) do
       case ClusterMetadata.brokers(cluster_metadata) do
@@ -662,7 +657,7 @@ defmodule KafkaEx.API do
     Enum.reduce_while(node_ids, {:ok, []}, fn node_id, {:ok, acc} ->
       case call_client(client, &{:list_groups, node_id, &1}, opts, generic_call_budget()) do
         {:ok, listings} -> {:cont, {:ok, acc ++ listings}}
-        {:error, reason} -> {:halt, {:error, {:node_error, node_id, normalize_error_reason(reason)}}}
+        {:error, _} = error -> {:halt, normalize_reply(error)}
       end
     end)
   end
@@ -1264,11 +1259,6 @@ defmodule KafkaEx.API do
   defp normalize_reply({:ok, result}), do: {:ok, result}
   defp normalize_reply({:error, %{error: error_atom}}), do: {:error, error_atom}
   defp normalize_reply({:error, error_atom}), do: {:error, error_atom}
-
-  # Unwrap a client %Error{} into its plain atom so list_groups' {:node_error, _, reason}
-  # carries the same error atoms every other function returns.
-  defp normalize_error_reason(%{error: error_atom}), do: error_atom
-  defp normalize_error_reason(reason), do: reason
 
   @doc """
   Fetch all available records from a topic partition.

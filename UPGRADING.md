@@ -125,6 +125,31 @@ client's own SASL configuration error, instead of `{:error, :no_broker}`. Retrie
 groups ride it out as before. Code that matched `:no_broker` to detect wrong
 credentials should match the SASL error instead.
 
+## `describe_group/3`, `metadata/2,3` and `list_groups/2` return a bare error atom
+
+Every `KafkaEx.API` function now returns `{:error, atom}`. Update code that
+matched the old shapes:
+
+```elixir
+# describe_group/3
+{:error, {_group_id, reason}}                    # before
+{:error, %KafkaEx.Client.Error{error: reason}}   # before
+{:error, reason}                                  # now
+
+# metadata/2,3
+{:error, %KafkaEx.Client.Error{error: :unknown_topic_or_partition, metadata: %{topics: unknown}}}  # before
+{:error, :unknown_topic_or_partition}                                                             # now
+{:error, %KafkaEx.Client.Error{error: :unknown_topic_id, metadata: %{topic_ids: ids}}}            # before
+{:error, :unknown_topic_id}                                                                       # now
+
+# list_groups/2
+{:error, {:node_error, node_id, reason}}         # before
+{:error, reason}                                  # now
+```
+
+The unknown topics or topic ids (`metadata`) and the failing broker
+(`list_groups`) are no longer returned.
+
 # Upgrading to KafkaEx 1.2.0
 
 This section covers changes since the 1.1 release. The 1.0 → 1.1 changes are
