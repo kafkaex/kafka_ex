@@ -115,6 +115,11 @@
   (`metadata_update_interval`), as in the Java producer. `KafkaEx.API.topics_metadata/2,3` still asks
   the broker on every call. A topic deleted since the last refresh gives `{:error, :no_broker}` on
   the first call, as with an explicit partition, and `{:error, :topic_not_found}` on the next one.
+* **Turning a decoded fetch response into `Fetch` / `Record` structs costs about a quarter of the CPU it did.**
+  Records are built as structs directly instead of through `Record.build/1`, and `Fetch.filter_from_offset/2`
+  filters and finds the last offset in one pass: for a 500-record response this step went from about 38,800 to
+  10,700 reductions (121 to 37 µs) in a local measurement. Kayrock's wire decoding is not affected. The results
+  are unchanged.
 
 ### Removed
 
