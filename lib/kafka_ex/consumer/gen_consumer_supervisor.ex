@@ -33,7 +33,8 @@ defmodule KafkaEx.Consumer.GenConsumer.Supervisor do
     * The owner holds the partition's membership (`member_id`,
       `member_epoch`) and passes the current one to `start_partition/3`;
       later changes go to the running consumer with
-      `KafkaEx.Consumer.GenConsumer.update_membership/3`. Nothing starts a
+      `KafkaEx.Consumer.GenConsumer.update_membership/3`, or the consumer
+      reads them from a `:member_epoch_ref` the owner keeps. Nothing starts a
       consumer behind the owner's back, so an update can never be lost to a
       restart and a consumer never comes back on an old epoch.
     * The owner should `Process.monitor/1` the returned pid right away. On a

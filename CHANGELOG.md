@@ -35,6 +35,9 @@
   `GenConsumer.start_link/5` return `{:error, :invalid_max_records}` and
   `ConsumerGroup.start_link/4` return `{:error, {:invalid_option, :invalid_max_records}}`. The
   `[:kafka_ex, :consumer, :process]` span's `message_count` is the chunk size.
+* `GenConsumer` option `:member_epoch_ref`: an `:atomics` holding the member's current epoch, read at
+  every OffsetCommit and OffsetFetch (requires `:member_epoch` and `:member_id`). `ConsumerGroup` passes
+  it to the consumers of a consumer-protocol (KIP-848) member.
 
 ### Changed
 
@@ -124,6 +127,15 @@
   only called the protocol's `parse_response` (use `KafkaEx.Protocol.KayrockProtocol.parse_response/2,3`),
   and `KafkaEx.Client.RequestContext`.
 * `KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers.check_for_errors/1`, which nothing called, was removed.
+
+### Deprecated
+
+* The `ConsumerGroup` option `:membership_update_timeout_ms` (consumer protocol) has no effect. It is still
+  accepted and validated. The consumers of a KIP-848 member now read the member epoch from one shared value
+  at every OffsetCommit and OffsetFetch, so the group manager no longer sends it to each consumer with
+  `GenConsumer.update_membership/3`. A commit after an epoch bump carries the new epoch at once instead of
+  waiting behind the consumer's fetch long-poll. `update_membership/3` is unchanged for consumers started
+  without `:member_epoch_ref`.
 
 ### Fixed
 

@@ -226,7 +226,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup do
   * `:heartbeat_retry_backoff_ms`, `:heartbeat_retry_max_backoff_ms`,
      `:partition_restart_backoff_ms`, `:partition_restart_max_backoff_ms`,
      `:topic_resolution_backoff_ms`, `:topic_resolution_max_backoff_ms`,
-     `:leave_timeout_ms`, `:membership_update_timeout_ms`
+     `:leave_timeout_ms`, `:membership_update_timeout_ms` (deprecated, no
+     effect)
 
   Options of both protocols:
 

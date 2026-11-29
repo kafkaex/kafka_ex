@@ -81,7 +81,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
       end
 
       send(test_pid, {:started, self(), tp, opts})
-      {:ok, %{tp: tp, test: test_pid, block_stop: false, block_update: false, fail_update: 0}}
+      {:ok, %{tp: tp, test: test_pid, block_stop: false, epoch_ref: opts[:member_epoch_ref]}}
     end
 
     def block_init(test_pid, tp), do: :persistent_term.put({__MODULE__, :block_init, test_pid, tp}, true)
@@ -113,27 +113,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
     def fail_init(test_pid, tp), do: :persistent_term.put({__MODULE__, :fail_init, test_pid, tp}, true)
 
     def handle_call(:block_stop, _from, state), do: {:reply, :ok, %{state | block_stop: true}}
-    def handle_call(:block_update, _from, state), do: {:reply, :ok, %{state | block_update: true}}
-    def handle_call({:fail_update, n}, _from, state), do: {:reply, :ok, %{state | fail_update: n}}
-
-    def handle_call({:update_membership, _membership}, _from, %{fail_update: n} = state) when n > 0 do
-      send(state.test, {:update_failed, self(), state.tp})
-      {:reply, {:error, :boom}, %{state | fail_update: n - 1}}
-    end
-
-    def handle_call({:update_membership, membership}, _from, state) do
-      if state.block_update do
-        send(state.test, {:update_blocked, self(), state.tp})
-
-        receive do
-          :release_update -> :ok
-        end
-      end
-
-      send(state.test, {:membership, self(), state.tp, membership})
-      {:reply, :ok, state}
-    end
-
+    def handle_call(:epoch, _from, state), do: {:reply, :atomics.get(state.epoch_ref, 1), state}
     def handle_call({:exit, reason}, _from, state), do: {:stop, reason, :ok, state}
 
     def terminate(reason, state) do
@@ -341,6 +321,14 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
       {:heartbeat_call, from, @group, opts} -> {:heartbeat, from, opts}
     after
       2_000 -> flunk("neither a terminate nor a heartbeat")
+    end
+  end
+
+  defp await_epoch(epoch, value, attempts \\ 200) do
+    cond do
+      :atomics.get(epoch, 1) == value -> :ok
+      attempts == 0 -> flunk("shared epoch never reached #{value}")
+      true -> Process.sleep(5) && await_epoch(epoch, value, attempts - 1)
     end
   end
 
@@ -635,7 +623,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
   # --- reconciliation ---------------------------------------------------------
 
   describe "reconciliation" do
-    test "revokes first, reports, then assigns; kept partitions keep running and get the new epoch" do
+    test "revokes first, reports, then assigns; kept partitions keep running and read the new epoch" do
       attach_telemetry([[:kafka_ex, :consumer, :reconcile]])
       %{manager: manager, sup: sup} = start_group()
       {_member_id, pids} = join_with([0, 1, 2])
@@ -657,10 +645,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
       assert_receive {:started, _p3, {"a", 3}, opts}
       assert opts[:member_epoch] == 2
 
-      for p <- [1, 2] do
-        pid = pids[p]
-        assert_receive {:membership, ^pid, {"a", ^p}, [member_epoch: 2]}
-      end
+      for p <- [1, 2], do: assert(GenServer.call(pids[p], :epoch) == 2)
 
       {from, ack} = next_heartbeat()
       assert owned_partitions(ack) == [{@id_a, 1}, {@id_a, 2}, {@id_a, 3}]
@@ -675,13 +660,14 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
       assert ConsumerGroup.assignments(sup) == [{"a", 1}, {"a", 2}, {"a", 3}]
     end
 
-    test "an epoch bump without an assignment change only pushes the epoch" do
+    test "an epoch bump without an assignment change moves the shared epoch and calls no consumer" do
       %{manager: manager} = start_group()
       {_member_id, %{0 => pid}} = join_with([0])
 
       {from, hb} = poke(manager)
       reply_ok(from, hb, 5)
-      assert_receive {:membership, ^pid, {"a", 0}, [member_epoch: 5]}
+      :ok = await_state(manager, &(&1.member_epoch == 5))
+      assert GenServer.call(pid, :epoch) == 5
       refute_receive {:heartbeat_call, _, _, _}, 200
       assert Process.alive?(pid)
     end
@@ -718,6 +704,43 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
       refute_received {:started, _, {"a", 1}, _}
     end
 
+    # Its acked offsets die with the old consumer, so a later commit never carries them under a newer epoch (KIP-1251).
+    test "a partition revoked and assigned back gets a new consumer, started at the newer epoch" do
+      %{manager: manager} = start_group()
+      {_member_id, pids} = join_with([0, 1])
+      p0 = pids[0]
+
+      {from, hb} = poke(manager)
+      reply_ok(from, hb, 2, assignment([{@id_a, "a", [1]}]))
+      assert_receive {:terminated, ^p0, {"a", 0}, :shutdown}
+      drain_until_owned([{@id_a, 1}])
+
+      {from, hb} = poke(manager)
+      reply_ok(from, hb, 3, assignment([{@id_a, "a", [0, 1]}]))
+
+      assert_receive {:started, new_p0, {"a", 0}, opts}, 5_000
+      assert new_p0 != p0
+      assert opts[:member_epoch] == 3
+    end
+
+    # A broker may bump the epoch before a partition's consumer stops; that consumer must not commit with it.
+    test "the shared epoch moves only once the consumers outside the new target are stopped" do
+      %{manager: manager} = start_group()
+      {_member_id, pids} = join_with([0, 1])
+      epoch = :sys.get_state(manager).epoch_ref
+      p0 = pids[0]
+      :ok = GenServer.call(p0, :block_stop)
+
+      {from, hb} = poke(manager)
+      reply_ok(from, hb, 2, assignment([{@id_a, "a", [1]}]))
+      assert_receive {:stop_blocked, ^p0, {"a", 0}}
+      assert :atomics.get(epoch, 1) == 1
+
+      send(p0, :release_stop)
+      assert_receive {:terminated, ^p0, {"a", 0}, :shutdown}
+      :ok = await_epoch(epoch, 2)
+    end
+
     test "a partition revoked while it is being restarted is not started again" do
       quiet(fn ->
         %{manager: manager} = start_group(partition_restart_backoff_ms: 300, partition_restart_max_backoff_ms: 300)
@@ -729,49 +752,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
         drain_until_owned([{@id_a, 1}])
         refute_receive {:started, _, {"a", 0}, _}, 500
       end)
-    end
-
-    test "an epoch push stuck behind a long fetch does not hold back a revoke" do
-      %{manager: manager} = start_group()
-      {_member_id, pids} = join_with([0, 1])
-      :ok = GenServer.call(pids[1], :block_update)
-
-      {from, hb} = poke(manager)
-      reply_ok(from, hb, 2)
-      p1 = pids[1]
-      assert_receive {:update_blocked, ^p1, {"a", 1}}
-
-      {from, hb} = poke(manager)
-      reply_ok(from, hb, 3, assignment([{@id_a, "a", [1]}]))
-      p0 = pids[0]
-      assert_receive {:terminated, ^p0, {"a", 0}, :shutdown}
-      {from, revoke_ack} = next_heartbeat()
-      assert owned_partitions(revoke_ack) == [{@id_a, 1}]
-      reply_ok(from, revoke_ack, 3)
-
-      # The blocked update (epoch 2) completes; the consumer is then moved on
-      # to epoch 3 (block again for the second update, released at once).
-      send(p1, :release_update)
-      assert_receive {:membership, ^p1, {"a", 1}, [member_epoch: 2]}
-      assert_receive {:update_blocked, ^p1, {"a", 1}}, 1_000
-      send(p1, :release_update)
-      assert_receive {:membership, ^p1, {"a", 1}, [member_epoch: 3]}
-    end
-
-    test "an epoch push stuck behind a long fetch does not hold back an assign" do
-      %{manager: manager} = start_group()
-      {_member_id, %{0 => p0}} = join_with([0])
-      :ok = GenServer.call(p0, :block_update)
-
-      {from, hb} = poke(manager)
-      reply_ok(from, hb, 2)
-      assert_receive {:update_blocked, ^p0, {"a", 0}}
-
-      {from, hb} = poke(manager)
-      reply_ok(from, hb, 3, assignment([{@id_a, "a", [0, 1]}]))
-      assert_receive {:started, _, {"a", 1}, opts}
-      assert opts[:member_epoch] == 3
-      send(p0, :release_update)
     end
 
     test "a crashed partition dropped from the target while a revoke runs is not restarted" do
@@ -1334,6 +1314,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
         %{manager: manager} = start_group()
         {member_id, %{0 => p0}} = join_with([0])
         :ok = await_state(manager, &(&1.inflight == nil))
+        epoch = :sys.get_state(manager).epoch_ref
         :ok = GenServer.call(p0, :block_stop)
 
         # A heartbeat is in flight when the shutdown starts.
@@ -1352,7 +1333,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
         assert keepalive[:member_epoch] == 2
         assert keepalive[:member_id] == member_id
         assert owned_partitions(keepalive) == [{@id_a, 0}]
-        reply_ok(from, keepalive, 2, nil, 100)
+        assert :atomics.get(epoch, 1) == 2
+        reply_ok(from, keepalive, 3, nil, 100)
+        :ok = await_epoch(epoch, 3)
 
         send(p0, :release_stop)
         assert_receive {:terminated, ^p0, {"a", 0}, :shutdown}
@@ -1449,7 +1432,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
         {_member_id, %{0 => pid}} = join_with([0])
         {from, hb} = poke(manager)
         reply_ok(from, hb, 2)
-        assert_receive {:membership, ^pid, _, [member_epoch: 2]}
+        :ok = await_state(manager, &(&1.member_epoch == 2))
 
         :ok = GenServer.call(pid, {:exit, :boom})
         assert_receive {:started, new_pid, {"a", 0}, opts}
@@ -1699,22 +1682,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
         assert_receive {:started, ^second, {"a", ^second_p}, _}, 5_000
         refute_receive {:started, _, {"a", ^first_p}, _}, 300
         assert Process.alive?(manager)
-      end)
-    end
-
-    test "a failed epoch push is retried only after :partition_restart_backoff_ms" do
-      quiet(fn ->
-        %{manager: manager} = start_group(partition_restart_backoff_ms: 400, partition_restart_max_backoff_ms: 400)
-        {_member_id, %{0 => p0}} = join_with([0])
-        :ok = GenServer.call(p0, {:fail_update, 1})
-
-        {from, hb} = poke(manager)
-        reply_ok(from, hb, 2)
-        assert_receive {:update_failed, ^p0, {"a", 0}}
-        failed_at = System.monotonic_time(:millisecond)
-
-        assert_receive {:membership, ^p0, {"a", 0}, [member_epoch: 2]}, 2_000
-        assert System.monotonic_time(:millisecond) - failed_at >= 300
       end)
     end
 

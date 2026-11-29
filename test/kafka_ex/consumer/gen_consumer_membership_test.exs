@@ -908,4 +908,118 @@ defmodule KafkaEx.Consumer.GenConsumerMembershipTest do
       assert :ok = GenConsumer.update_membership(pid, [])
     end
   end
+
+  describe "a shared member epoch (:member_epoch_ref)" do
+    setup do
+      original = Application.get_env(:kafka_ex, :load_offsets_retry_backoff_ms)
+      Application.put_env(:kafka_ex, :load_offsets_retry_backoff_ms, 60_000)
+
+      on_exit(fn ->
+        if is_nil(original) do
+          Application.delete_env(:kafka_ex, :load_offsets_retry_backoff_ms)
+        else
+          Application.put_env(:kafka_ex, :load_offsets_retry_backoff_ms, original)
+        end
+      end)
+    end
+
+    defp shared_epoch(epoch) do
+      ref = :atomics.new(1, signed: true)
+      :atomics.put(ref, 1, epoch)
+      ref
+    end
+
+    test "every commit after the shared epoch moves carries the new epoch, without a call to the consumer" do
+      ref = shared_epoch(3)
+      {client, pid} = start_consumer(member_id: "m", member_epoch: 3, member_epoch_ref: ref)
+      wait_for_commits(client, 1)
+
+      :atomics.put(ref, 1, 4)
+
+      wait_until(fn -> List.last(commit_opts(client))[:member_epoch] == 4 end)
+      assert Process.alive?(pid)
+    end
+
+    test "a startup offset fetch rejected as stale is retried as soon as the shared epoch moves" do
+      capture_log(fn ->
+        ref = shared_epoch(3)
+
+        {client, _pid} =
+          start_consumer([member_id: "m", member_epoch: 3, member_epoch_ref: ref], %{
+            offset_fetch: {:error, :stale_member_epoch}
+          })
+
+        wait_until(fn -> length(offset_fetch_opts(client)) == 1 end)
+        ok = {:ok, [%{partition_offsets: [%{offset: 0, error_code: :no_error}]}]}
+        :ok = MockClient.put_response(client, :offset_fetch, ok)
+
+        :atomics.put(ref, 1, 4)
+
+        assert [first, second | _] = wait_until_fetched(client, 2)
+        assert {first[:member_epoch], second[:member_epoch]} == {3, 4}
+      end)
+    end
+
+    test "the commit made on shutdown carries the shared epoch" do
+      ref = shared_epoch(3)
+
+      {client, pid} =
+        start_consumer(
+          [
+            member_id: "m",
+            member_epoch: 3,
+            member_epoch_ref: ref,
+            commit_threshold: 1_000_000,
+            commit_interval: 600_000
+          ],
+          %{},
+          AsyncConsumer
+        )
+
+      wait_until(fn -> length(fetch_calls(client)) >= 3 end)
+      :atomics.put(ref, 1, 9)
+      stop_safely(pid)
+
+      assert [opts] = commit_opts(client)
+      assert opts[:member_epoch] == 9
+    end
+
+    test "a shared epoch without a valid :member_epoch and :member_id is {:error, :invalid_membership}" do
+      Process.flag(:trap_exit, true)
+      {:ok, client} = MockClient.start_link(%{})
+
+      for opts <- [
+            [member_id: "m", member_epoch_ref: shared_epoch(3)],
+            [member_epoch: 3, member_epoch_ref: shared_epoch(3)],
+            [member_id: "m", member_epoch: 3, member_epoch_ref: :not_atomics]
+          ] do
+        assert GenConsumer.start_link(TestConsumer, "g", "t", 0, [client: client] ++ opts) ==
+                 {:error, :invalid_membership},
+               inspect(opts)
+      end
+    end
+
+    test "a commit wait after a stale rejection ends as soon as the shared epoch moves" do
+      capture_log(fn ->
+        ref = shared_epoch(3)
+
+        {client, _pid} =
+          start_consumer([member_id: "m", member_epoch: 3, member_epoch_ref: ref, commit_interval: 60_000], %{
+            offset_commit: {:error, :stale_member_epoch}
+          })
+
+        wait_for_commits(client, 1)
+        :ok = MockClient.put_response(client, :offset_commit, {:ok, []})
+
+        :atomics.put(ref, 1, 4)
+
+        assert List.last(wait_for_commits(client, 2))[:member_epoch] == 4
+      end)
+    end
+  end
+
+  defp wait_until_fetched(client, count) do
+    wait_until(fn -> length(offset_fetch_opts(client)) >= count end)
+    offset_fetch_opts(client)
+  end
 end

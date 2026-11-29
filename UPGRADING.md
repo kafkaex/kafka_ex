@@ -110,6 +110,13 @@ An older node calling a client on an upgraded node gets
 `{:error, :unsupported_call}`. Both last until every node that calls another
 node's client is upgraded.
 
+## `:membership_update_timeout_ms` has no effect
+
+The consumers of a consumer-protocol (KIP-848) group read the member epoch at
+every commit instead of being sent it, so the `ConsumerGroup` option
+`:membership_update_timeout_ms` no longer does anything. It is still accepted;
+remove it from your configuration at your convenience.
+
 # Upgrading to KafkaEx 1.2.0
 
 This section covers changes since the 1.1 release. The 1.0 → 1.1 changes are
