@@ -1,0 +1,37 @@
+- [START HERE — v1.3.0 resume](START-HERE-v1.3.0-resume.md) — CZYTAJ NAJPIERW KAŻDEJ SESJI: kim jestem, jedyny cel (release v1.3.0), gdzie skończyliśmy (handoff-rc1 + rc1/rc2-requirements), następny krok
+- [LESSONS v1.3.0 — READ BEFORE DESIGN/BRIEF](lessons-v1.3.0-summary.md) — all lessons: simplicity over layers, size budgets, review loops, style, git/CI, communication
+- [NEVER test-only code in lib](feedback-no-test-only-code-in-lib.md) — owner hard rule 2026-11-24: lib holds only what production uses; tests adapt
+- [Ask only about code state, verified](feedback-questions-only-about-code-state.md) — owner hard rule 2026-11-24: questions only about current/target code, verified first; NEVER close a decision myself
+- [MOJA ROLA: Senior Kafka Engineer, release v1.3.0](role-senior-kafka-engineer-v1.3.0.md) — TO JESTEM JA w tym repo; pełny proces release v1.3.0 (fazy, PR po PR, review Fable, MERGED przed kolejnym PR); czytaj na starcie sesji
+- [Improvements allowed, no regressions](improvements-allowed-no-regressions.md) — ALWAYS tell the owner about possible improvements; only service degradation / public-API breaks are forbidden
+- [No PR without explicit OK](no-pr-without-explicit-ok.md) — don't push/open PRs until the user explicitly says so at push time
+- [No asking for plain push to open PR](feedback-no-asking-for-plain-push-to-open-pr.md) — owner 2026-11-29: verified fast-forward pushes to an open PR branch go without asking; force-push/new PR still ask
+- [No commit design docs](no-commit-design-docs.md) — never commit design/planning docs to the repo
+- [Kafka_ex consumer-group resilience](kafka-ex-consumer-group-resilience.md) — 17-issue defect inventory + PR-2..6 plan + fix skill; PR-1 is Nicoleta's
+- [Kafka_ex architecture backlog](kafka-ex-architecture-backlog.md) — consolidated 17-item improvement backlog (config=Option A, split-by-deepening); awaiting user direction on what to act on
+- [Kafka_ex non-blocking Manager follow-up](kafka-ex-nonblocking-manager-followup.md) — deferred v1.1.0 fix: join/sync off Manager callback (monitored Task); pending mirror to Obsidian [[Release v1.1.0]]
+- [Prefers self-documenting code](prefers-self-documenting-code.md) — terse code, minimal comments; default to NO comment, comment only the non-obvious why
+- [Kafka_ex v1.1.0 release review](kafka-ex-v1.1.0-release-review.md) — final review outcome: 7 fix PRs #578-584, bump #576 pending CHANGELOG+rebase, deferred #1 stream offset-loss + Improvement 22
+- [Kafka_ex v1.1.1/v1.0.2 patch](kafka-ex-v1.1.1-v1.0.2-patch.md) — metadata storm+liveness fix, PR #588 green, OOM-2 stall fix (local, unpushed), full v1.0.0→v1.1.1 audit → 1.2.0 ticket
+- [Kafka_ex local dialyzer MapSet gotcha](kafka-ex-local-dialyzer-mapset-gotcha.md) — local mix dialyzer on 1.19/OTP 28 gives false opaque-MapSet warnings for Client.State; trust CI
+- [Kafka_ex 1.2.0 RFC decisions](kafka-ex-1.2.0-rfc-decisions.md) — client-process-split RFC (local, uncommitted); grill-me-locked design (per-client infra, gen_statem store, 3 conn roles) + open items; "per-partition fetch" there is SUPERSEDED by the per-(node, role) model, see tracker-epic0
+- [Kafka_ex RFC 0001 maintainer review](kafka-ex-rfc-0001-maintainer-review.md) — 3 adversarial reviews; A(correctness)/B(delivery)/C(docs) findings, worked one by one
+- [Kafka_ex 1.2.0 tracker + Epic 0](kafka-ex-1.2.0-tracker-epic0.md) — release-1.2.0 Initiative structure; Epic 0 (tasks 487/488, PR #592); RFC REWRITTEN 2026-09-27 (4 sections + 26 decision blocks) then two external reviews applied 2026-09-28 (commit cdca294, unpushed): deadline-from-send-time, first_available fan-out, api_versions stays live query, PR1 behaviour-preserving, gate/timeout split, metadata-connection failover, #445 downgraded to hypothesis. Fetch = connection PER PARTITION (brod-style, user's call). Polish mirror .pl.md + both review files stay OUT of git. PR #592 needs force-push OK; milestone activation is human-only
+- [RFC scope rule](rfc-scope-problem-state-changes.md) — an RFC shows only problem / current state / changes+fixes; no CHANGELOG/UPGRADING or release mechanics in the doc
+- [RFC plain language](rfc-plain-language.md) — RFC must be simple: cut prose/slang but never lose meaning; show a diff per edit; retitle ⇒ fix anchors
+- [Kafka_ex leaderless-partition fix](kafka-ex-leaderless-partition-fix.md) — RF=1 leader move killed the consumer group; shipped in PR 590/591, 5 items deferred to 1.2.0
+- [Kafka_ex acks review 1.2.0 backlog](kafka-ex-acks-review-1.2.0-backlog.md) — 590/591 review: fetch double-retry HOL-blocking + idempotent producer deferred to 1.2.0; rest actioned in-branch
+- [Kafka_ex KIP-848 stack review](kafka-ex-kip848-stack-review.md) — bjhaid's PRs 610→611→612: no concrete bugs, tests green; key RFC conflict = coordinator re-discovery vs D15 parking
+- [Always reply in Polish](always-reply-in-polish.md) — every user-facing message in Polish, even mid-task status; I drifted to English twice on 2026-11-08
+- [Kayrock null-handling scan](kayrock-null-handling-scan.md) — PR 67 (fetch null records + forgotten_topics_data), stacked on PR 66, ships in 1.1.1; scan closed, all findings resolved
+- [Kafka_ex RFC 0001 v1.3.0 initiative plan](kafka-ex-rfc0001-v1.3.0-initiative-plan.md) — RFC accepted; 2 epics/20 tasks drafted + advisor-reviewed, not yet in tracker; rc releases observed in owner app (TBD)
+- [RFC 0001: one task per merge](rfc0001-one-task-per-merge.md) — one tracker task at a time; next only after the user merges, then refresh master
+- [Review round limit](review-round-limit.md) — max 2 Fable rounds per phase, task reviews max 5; leftovers ruled, not looped
+- [RC phase supervisor rules](rc-phase-supervisor-rules.md) — 2026-11-17: I only supervise; PR max 10 commits; tdd→Fable review→receiving→simplification; max 3 review runs; stacked PRs for whole rc phase
+- [Docker compose gotcha in worktrees](kafka-ex-docker-worktree-compose-gotcha.md) — docker_up.sh from a worktree collides with the kafka_ex project; reset with -p kafka_ex; integration files need --only <tag>
+- [Reviews via Fable](reviews-via-fable.md) — owner 2026-11-20: every review and hard design consultation runs on model fable
+- [No keyword if/else](feedback-no-keyword-if-else.md) — one-line `do:` OK; any def/if keyword form wrapped to 2+ lines → block form
+- [Size budget for agents](feedback-size-budget-for-agents.md) — owner furious at 5000-line PRs; since 2026-11-26 no line limit: readable domain code, no new modules, justify each new function, reuse helpers
+- [ClusterMetadata deprecation in 1.4.0](project-cluster-metadata-deprecation-1-4-0.md) — owner: mark ClusterMetadata deprecated in v1.4.0, keep it untouched in 1.3.x
+- [Check containers before stopping](feedback-check-containers-before-stopping.md) — 2026-11-26 stopping fabryka-* lost 5 auto-remove containers, 11 unrestartable (deleted bind dirs); inspect first
+- [Simplicity over layers](feedback-simplicity-over-layers.md) — owner: my strategy grew code needlessly; reuse existing blocking calls, sequential code, no edge-case designs
