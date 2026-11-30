@@ -146,6 +146,18 @@ defmodule KafkaEx.Consumer.ConsumerGroupProtocolOptionTest do
       end
     end
 
+    test ":classic gives the Manager its consumers' :shutdown, a LeaveGroup and a margin, never under 25s" do
+      shutdown = fn opts ->
+        {:ok, {_flags, [child]}} =
+          ConsumerGroup.init({{KafkaEx.Consumer.GenConsumer, NoopConsumer}, @group, ["topic"], opts})
+
+        child.shutdown
+      end
+
+      assert shutdown.(shutdown: 40_000) == 50_000
+      assert shutdown.(shutdown: 10_000) == 25_000
+    end
+
     test "explicit group_protocol: :classic builds exactly the default child spec" do
       args = fn opts -> {{KafkaEx.Consumer.GenConsumer, NoopConsumer}, @group, ["topic"], opts} end
       {:ok, {flags, [default]}} = ConsumerGroup.init(args.(heartbeat_interval: 1_000))

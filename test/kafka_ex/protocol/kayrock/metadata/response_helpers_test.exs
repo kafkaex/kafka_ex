@@ -1,6 +1,7 @@
 defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpersTest do
   use ExUnit.Case, async: true
 
+  alias KafkaEx.Client.Error
   alias KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers
   alias KafkaEx.Cluster.Broker
   alias KafkaEx.Cluster.ClusterMetadata
@@ -53,19 +54,29 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpersTest do
     test "returns parse_error for response missing brokers key" do
       response = %{topics: []}
 
-      assert {:error, {:parse_error, %KeyError{key: :brokers}}} = ResponseHelpers.to_cluster_metadata(response)
+      assert {:error, %Error{error: :parse_error, metadata: %{exception: %KeyError{key: :brokers}}}} =
+               ResponseHelpers.to_cluster_metadata(response)
     end
 
     test "returns parse_error for response missing topics key" do
       response = %{brokers: []}
 
-      assert {:error, {:parse_error, %KeyError{key: :topics}}} = ResponseHelpers.to_cluster_metadata(response)
+      assert {:error, %Error{error: :parse_error, metadata: %{exception: %KeyError{key: :topics}}}} =
+               ResponseHelpers.to_cluster_metadata(response)
+    end
+
+    test "logs the exception a parse_error hides from the caller" do
+      log = ExUnit.CaptureLog.capture_log(fn -> ResponseHelpers.to_cluster_metadata(%{topics: []}) end)
+
+      assert log =~ "Metadata response could not be parsed"
+      assert log =~ "key :brokers not found"
     end
 
     test "returns parse_error for non-list brokers" do
       response = %{brokers: "not a list", topics: []}
 
-      assert {:error, {:parse_error, %FunctionClauseError{}}} = ResponseHelpers.to_cluster_metadata(response)
+      assert {:error, %Error{error: :parse_error, metadata: %{exception: %FunctionClauseError{}}}} =
+               ResponseHelpers.to_cluster_metadata(response)
     end
   end
 
@@ -236,34 +247,6 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpersTest do
       [partition] = result
       assert partition.replicas == []
       assert partition.isr == []
-    end
-  end
-
-  describe "check_for_errors/1" do
-    test "returns :ok when no topic errors" do
-      response = %{
-        topics: [
-          %{name: "topic1", error_code: 0},
-          %{name: "topic2", error_code: 0}
-        ]
-      }
-
-      assert :ok = ResponseHelpers.check_for_errors(response)
-    end
-
-    test "returns error tuple with topic errors" do
-      response = %{
-        topics: [
-          %{name: "good-topic", error_code: 0},
-          %{name: "unknown-topic", error_code: 3},
-          %{name: "auth-topic", error_code: 29}
-        ]
-      }
-
-      assert {:error, {:topic_errors, errors}} = ResponseHelpers.check_for_errors(response)
-      assert length(errors) == 2
-      assert {"unknown-topic", :unknown_topic_or_partition} in errors
-      assert {"auth-topic", :topic_authorization_failed} in errors
     end
   end
 

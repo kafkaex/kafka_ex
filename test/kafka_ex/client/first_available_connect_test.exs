@@ -1,8 +1,6 @@
 defmodule KafkaEx.Client.FirstAvailableConnectTest do
   use KafkaEx.TestSupport.PinCase, async: false
 
-  alias KafkaEx.Client.MetadataStore
-
   @moduletag pin_set: :invariant
 
   @ports [9092, 9093]
@@ -16,7 +14,7 @@ defmodule KafkaEx.Client.FirstAvailableConnectTest do
     %{store: %{pid: store}, reconnect_backoff: backoff} = :sys.get_state(client)
 
     for port <- @ports do
-      {:ok, pid} = MetadataStore.connection(store, {host, port}, 1_000)
+      {:ok, pid} = metadata_connection(store, {host, port})
       FakeTransport.close(fake, {host, port})
       assert {state, _data} = :sys.get_state(pid)
       refute state == :connected

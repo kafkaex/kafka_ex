@@ -32,6 +32,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerFatalRejoinTest do
   alias KafkaEx.TestSupport.ProcessHelpers
   alias KafkaEx.TestSupport.TestGenConsumer
 
+  # The rejoin runs in a joiner linked to the caller, which gets its result.
+  defp rejoin_result({:noreply, %{joiner: joiner}}) do
+    assert_receive {:joined, ^joiner, result}, 2_000
+    result
+  end
+
   # A pid that has already exited — mirrors reality, where the heartbeat process
   # is dead by the time its `{:EXIT, _, _}` reaches the Manager. Using it as
   # `heartbeat_timer` makes `stop_heartbeat_timer/1` (during rebalance) a no-op
@@ -47,12 +53,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerFatalRejoinTest do
   end
 
   defp heartbeat_state(client, timer) do
-    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
-    on_exit(fn -> ProcessHelpers.stop_safely(sup) end)
-
     %State{
       client: client,
-      supervisor_pid: sup,
       group_name: "g",
       topics: ["t"],
       member_id: "m",
@@ -75,9 +77,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerFatalRejoinTest do
       timer = dead_pid()
       state = heartbeat_state(client, timer)
 
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_info({:EXIT, timer, {:shutdown, {:rejoin, :illegal_generation}}}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_info({:EXIT, timer, {:shutdown, {:rejoin, :illegal_generation}}}, state))
 
       # :illegal_generation keeps member_id -> rejoin uses "m"
       assert {:join_group, "g", "m"} in MockClient.get_calls(client)
@@ -90,9 +91,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerFatalRejoinTest do
       timer = dead_pid()
       state = heartbeat_state(client, timer)
 
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_info({:EXIT, timer, {:shutdown, {:rejoin, :unknown_member_id}}}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_info({:EXIT, timer, {:shutdown, {:rejoin, :unknown_member_id}}}, state))
 
       calls = MockClient.get_calls(client)
       # :unknown_member_id clears member_id -> rejoin uses "" (broker assigns fresh)
@@ -121,9 +121,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerFatalRejoinTest do
 
       state = heartbeat_state(client, dead_pid())
 
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_cast({:rejoin_required, :group_id_not_found, 7}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_cast({:rejoin_required, :group_id_not_found, 7}, state))
 
       # A fresh join sends member_id "" (manager.ex: `member_id || ""`).
       calls = MockClient.get_calls(client)
@@ -138,9 +137,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerFatalRejoinTest do
 
         state = heartbeat_state(client, dead_pid())
 
-        assert_raise KafkaEx.JoinGroupError, fn ->
-          Manager.handle_cast({:rejoin_required, unquote(reason), 7}, state)
-        end
+        assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+                 rejoin_result(Manager.handle_cast({:rejoin_required, unquote(reason), 7}, state))
 
         assert {:join_group, "g", "m"} in MockClient.get_calls(client)
       end

@@ -96,10 +96,19 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerJoinRetryTest do
         {:ok, %JoinGroup{member_id: "m1", leader_id: "m2", generation_id: 7, members: []}}
       )
 
-    assert GenServer.call(manager, :generation_id) == 7
+    :ok = await_generation(manager, 7)
     assert GenServer.call(manager, :member_id) == "m1"
     assert {:sync_group, "long-join-retry-group", 7, "m1"} in MockClient.get_calls(mock)
 
     stop_safely(manager)
+  end
+
+  defp await_generation(manager, generation) do
+    if GenServer.call(manager, :generation_id) == generation do
+      :ok
+    else
+      Process.sleep(5)
+      await_generation(manager, generation)
+    end
   end
 end

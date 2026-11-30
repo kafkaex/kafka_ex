@@ -11,6 +11,7 @@ defmodule KafkaEx.Client do
   """
 
   alias KafkaEx.Config
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Telemetry
 
   alias KafkaEx.Client.ConnectionRegistry
@@ -32,8 +33,6 @@ defmodule KafkaEx.Client do
   alias KafkaEx.Messages.RecordMetadata
   alias KafkaEx.Support.OptionalDeps
   alias KafkaEx.Support.Retry
-
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
 
   use GenServer
 
@@ -279,8 +278,9 @@ defmodule KafkaEx.Client do
 
   # Never raises, so the boot's own error is the one raised.
   defp stop_supervisor_after_failed_boot(supervisor, store) do
-    connections = Enum.map(boot_connections(supervisor), fn pid -> {pid, Process.monitor(pid)} end)
     stop_store(store)
+    connections = Enum.map(boot_connections(supervisor), fn pid -> {pid, Process.monitor(pid)} end)
+    Enum.each(connections, fn {pid, _ref} -> ConnectionStateMachine.stop(pid, :init_error) end)
 
     Enum.each(connections, fn {pid, ref} ->
       receive do
@@ -393,7 +393,7 @@ defmodule KafkaEx.Client do
 
   @impl true
   def handle_info({:kafka_ex_metadata_store, :swapped}, state) do
-    {:noreply, state |> ensure_store() |> stop_departed_connections()}
+    {:noreply, ensure_store(state)}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{permit: {_holder, ref}} = state) do
@@ -424,26 +424,6 @@ defmodule KafkaEx.Client do
     end
   end
 
-  # An empty broker list means the table is gone, not that every broker departed.
-  defp stop_departed_connections(state) do
-    case brokers(state) do
-      [] -> state
-      brokers -> stop_unadvertised(state, MapSet.new(brokers, &{&1.host, &1.port}))
-    end
-  end
-
-  # The registry deletes each row on the connection's :DOWN.
-  defp stop_unadvertised(state, advertised) do
-    for {{host, port, _role}, pid} <- :ets.tab2list(state.conns), not MapSet.member?(advertised, {host, port}) do
-      ConnectionStateMachine.stop(pid, :metadata_update)
-    end
-
-    state
-  rescue
-    # A restarted registry took its table and connections with it before the client saw the store's :DOWN.
-    ArgumentError -> state
-  end
-
   # Until a store and its registry answer, the client keeps store: nil and callers wait for the table.
   defp ensure_store(%State{store: nil} = state) do
     with registry when is_pid(registry) <- ClientSupervisor.connection_registry(state.supervisor),
@@ -463,9 +443,15 @@ defmodule KafkaEx.Client do
   defp operate({:cluster_metadata, _opts}, _spec, context, metadata), do: {cluster_metadata(context), metadata}
 
   defp operate({:topic_metadata, topics, opts}, _spec, context, metadata) do
-    allow_topic_creation = Keyword.get(opts, :allow_topic_creation, false)
-    result = refresh(context, %{topics: topics, allow_auto_topic_creation: allow_topic_creation})
-    {topics_reply(result, topics, cached_topics(context, topics)), metadata}
+    cached = cached_topics(context, topics)
+
+    if Keyword.get(opts, :refresh) == :when_missing and all_cached?(cached, topics) do
+      {{:ok, cached}, metadata}
+    else
+      allow_topic_creation = Keyword.get(opts, :allow_topic_creation, false)
+      result = refresh(context, %{topics: topics, allow_auto_topic_creation: allow_topic_creation})
+      {topics_reply(result, topics, cached_topics(context, topics)), metadata}
+    end
   end
 
   defp operate({:network_request, request, node_selector, _opts}, _spec, context, metadata) do
@@ -524,8 +510,10 @@ defmodule KafkaEx.Client do
   end
 
   defp topics_reply({:error, _reason} = error, topics, cached) do
-    if length(cached) == length(Enum.uniq(topics)), do: {:ok, cached}, else: error
+    if all_cached?(cached, topics), do: {:ok, cached}, else: error
   end
+
+  defp all_cached?(cached, topics), do: length(cached) == length(Enum.uniq(topics))
 
   defp rediscover_coordinator(context, group) do
     with_store(context, {:error, :timeout}, &round_call_timeout(context, &1), fn store, timeout ->
@@ -545,7 +533,6 @@ defmodule KafkaEx.Client do
     MetadataTable.select(tid, selector, hints_for(context, selector))
   end
 
-  defp brokers(%State{store: nil}), do: []
   defp brokers(%State{store: %{tid: tid}}), do: MetadataTable.brokers(tid)
 
   defp cached_topics(%State{store: %{tid: tid}}, topics) do
@@ -726,7 +713,7 @@ defmodule KafkaEx.Client do
         api: api,
         route: route,
         opts: opts,
-        parse: &@protocol.parse_response(api, &1),
+        parse: &KayrockProtocol.parse_response(api, &1),
         retryable?: &Retry.data_plane_retryable?/1,
         send_once?: &Retry.transport_timeout?/1,
         rediscover_coordinator?: false,
@@ -743,7 +730,7 @@ defmodule KafkaEx.Client do
   defp attach_store(%{api: api} = spec, context) when api in @topic_id_requests do
     %State{store: %{tid: tid}} = context
     resolver = topic_name_parse_opts(tid)
-    %{spec | store_tid: tid, parse: &@protocol.parse_response(api, &1, resolver)}
+    %{spec | store_tid: tid, parse: &KayrockProtocol.parse_response(api, &1, resolver)}
   end
 
   defp attach_store(spec, _context), do: spec
@@ -759,7 +746,7 @@ defmodule KafkaEx.Client do
 
   # A broker that is not the controller refuses every topic; a refusal of only some is the broker's per-topic answer.
   defp controller_answer(api, response) do
-    case @protocol.parse_response(api, response) do
+    case KayrockProtocol.parse_response(api, response) do
       {:ok, %{topic_results: [_ | _] = results}} = parsed ->
         if Enum.all?(results, &(&1.error == :not_controller)) do
           {:error, Error.build(:not_controller, %{})}
@@ -976,8 +963,8 @@ defmodule KafkaEx.Client do
   end
 
   defp metadata_with_topic_errors(response) do
-    with {:ok, metadata} <- @protocol.parse_response(:metadata, response) do
-      {:ok, {metadata, ResponseParser.metadata_topic_errors(response)}}
+    with {:ok, metadata} <- KayrockProtocol.parse_response(:metadata, response) do
+      {:ok, {metadata, KayrockProtocol.metadata_topic_errors(response)}}
     end
   end
 
@@ -1347,7 +1334,7 @@ defmodule KafkaEx.Client do
   end
 
   defp targets(%NodeSelector{strategy: :first_available} = selector, request, context) do
-    {operation, _version} = @protocol.request_info(request)
+    {operation, _version} = KayrockProtocol.request_info(request)
 
     case NodeSelector.connection_role(selector, operation) do
       :metadata -> metadata_candidates(context)
@@ -1407,7 +1394,7 @@ defmodule KafkaEx.Client do
 
   # Every candidate's connection is taken before the walk, as a store round takes the store's.
   defp first_response(request, built_by, selector, brokers, timeout, context) do
-    {operation, _version} = @protocol.request_info(request)
+    {operation, _version} = KayrockProtocol.request_info(request)
     role = NodeSelector.connection_role(selector, operation)
 
     walk =
@@ -1503,15 +1490,6 @@ defmodule KafkaEx.Client do
     :exit, _reason -> {:error, :timeout, @no_bytes}
   end
 
-  # The store answers nil while its connection supervisor restarts, and that restart takes the store along.
-  defp ensure_connection(context, {host, port, :metadata}) do
-    case with_store(context, :stale_context, &MetadataStore.connection(&1.pid, {host, port}, &2)) do
-      {:ok, nil} -> :stale_context
-      {:ok, pid} -> pid
-      :stale_context -> :stale_context
-    end
-  end
-
   defp ensure_connection(context, key) do
     case registered(context.conns, key) do
       nil -> connect(context, key)
@@ -1540,18 +1518,6 @@ defmodule KafkaEx.Client do
     # A wait the deadline cut short ends on :timeout, as a route the deadline cut short does.
     :exit, {:timeout, _call} -> if time_left(context.deadline) == 0, do: {:error, :timeout}, else: nil
     :exit, {reason, _call} when reason in [:noproc, :shutdown, :killed] -> :stale_context
-  end
-
-  @doc false
-  # While the client supervisor restarts the connection supervisor there is none, or a dying one, to start under.
-  @spec start_connection(pid(), map()) :: DynamicSupervisor.on_start_child() | :restarting
-  def start_connection(supervisor, args) do
-    case ClientSupervisor.connection_supervisor(supervisor) do
-      nil -> :restarting
-      connections -> DynamicSupervisor.start_child(connections, {ConnectionStateMachine, args})
-    end
-  catch
-    :exit, {reason, _call} when reason in [:noproc, :shutdown, :killed] -> :restarting
   end
 
   # Binds the two values, not the state, so a connection never holds the client's state.

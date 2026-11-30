@@ -11,7 +11,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRecoverableErrorTest do
   """
   use ExUnit.Case, async: false
 
-  setup {KafkaEx.Test.MockClient, :stub_request}
+  setup {KafkaEx.Test.MockClient, :stub_request_globally}
 
   import KafkaEx.TestSupport.ProcessHelpers
 
@@ -20,6 +20,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRecoverableErrorTest do
   alias KafkaEx.Test.MockClient
 
   defp heartbeat_exit(timer, reason), do: {:EXIT, timer, {:shutdown, {:error, reason}}}
+
+  # The rejoin runs in a joiner linked to the caller, which gets its result.
+  defp rejoin_result({:noreply, %{joiner: joiner}}) do
+    assert_receive {:joined, ^joiner, result}, 2_000
+    result
+  end
 
   # A pid that has already exited — the heartbeat-error EXIT clause only acts on
   # the CURRENT heartbeat_timer, so the EXIT pid must equal state.heartbeat_timer.
@@ -49,14 +55,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRecoverableErrorTest do
     {:ok, client} = MockClient.start_link(%{join_group: {:error, :illegal_generation}})
     on_exit(fn -> stop_safely(client) end)
 
-    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
-    on_exit(fn -> stop_safely(sup) end)
-
     timer = dead_pid()
 
     state = %State{
       client: client,
-      supervisor_pid: sup,
       group_name: "g",
       topics: ["t"],
       member_id: "m",
@@ -67,9 +69,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRecoverableErrorTest do
       heartbeat_timer: timer
     }
 
-    assert_raise KafkaEx.JoinGroupError, fn ->
-      Manager.handle_info(heartbeat_exit(timer, :closed), state)
-    end
+    assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+             rejoin_result(Manager.handle_info(heartbeat_exit(timer, :closed), state))
 
     # the recoverable path actually attempted a rejoin against the coordinator
     assert {:join_group, "g", "m"} in MockClient.get_calls(client)
@@ -79,7 +80,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerRecoverableErrorTest do
     # A heartbeat that was already replaced during a rebalance can deliver its
     # error EXIT late. It must NOT drive a rebalance off the current state — it is
     # dropped by the stale-timer clause. (No client/supervisor needed: a spurious
-    # rebalance here would crash on the nil supervisor_pid.)
+    # rebalance here would crash on the nil client.)
     current = dead_pid()
     stale = dead_pid()
 

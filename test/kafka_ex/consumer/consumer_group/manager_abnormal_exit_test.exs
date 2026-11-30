@@ -37,13 +37,19 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
   """
   use ExUnit.Case, async: false
 
-  setup {KafkaEx.Test.MockClient, :stub_request}
+  setup {KafkaEx.Test.MockClient, :stub_request_globally}
 
   import KafkaEx.TestSupport.ProcessHelpers
 
   alias KafkaEx.Consumer.ConsumerGroup.Manager
   alias KafkaEx.Consumer.ConsumerGroup.Manager.State
   alias KafkaEx.Test.MockClient
+
+  # The rejoin runs in a joiner linked to the caller, which gets its result.
+  defp rejoin_result({:noreply, %{joiner: joiner}}) do
+    assert_receive {:joined, ^joiner, result}, 2_000
+    result
+  end
 
   # A pid that has already exited — mirrors reality, where the heartbeat is dead
   # by the time its {:EXIT, _, _} reaches the Manager. As heartbeat_timer it also
@@ -70,14 +76,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
     {:ok, client} = MockClient.start_link(%{join_group: {:error, :illegal_generation}})
     on_exit(fn -> stop_safely(client) end)
 
-    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
-    on_exit(fn -> stop_safely(sup) end)
-
     timer = dead_pid()
 
     state = %State{
       client: client,
-      supervisor_pid: sup,
       group_name: "g",
       topics: ["t"],
       member_id: "m",
@@ -90,17 +92,15 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
       heartbeat_timer: timer
     }
 
-    assert_raise KafkaEx.JoinGroupError, fn ->
-      Manager.handle_info({:EXIT, timer, :killed}, state)
-    end
+    assert {:raised, %KafkaEx.JoinGroupError{}, _} = rejoin_result(Manager.handle_info({:EXIT, timer, :killed}, state))
 
     # An abnormal crash carries no identity-reset semantics -> keep member_id.
     assert {:join_group, "g", "m"} in MockClient.get_calls(client)
   end
 
   test "an abnormal EXIT from a stale (non-current) heartbeat is dropped" do
-    # No client/supervisor: a spurious rebalance here would crash on nil
-    # supervisor_pid, so {:noreply, state} also proves nothing was acted on.
+    # No client/supervisor: a spurious rebalance here would crash on the nil
+    # client, so {:noreply, state} also proves nothing was acted on.
     current = dead_pid()
     stale = dead_pid()
 
@@ -120,14 +120,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
     {:ok, client} = JoinResetMockClient.start_link()
     on_exit(fn -> stop_safely(client) end)
 
-    {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
-    on_exit(fn -> stop_safely(sup) end)
-
     timer = dead_pid()
 
     state = %State{
       client: client,
-      supervisor_pid: sup,
       group_name: "g",
       topics: ["t"],
       member_id: "m",
@@ -140,9 +136,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
       heartbeat_timer: timer
     }
 
-    assert_raise KafkaEx.JoinGroupError, fn ->
-      Manager.handle_info({:EXIT, timer, :killed}, state)
-    end
+    assert {:raised, %KafkaEx.JoinGroupError{}, _} = rejoin_result(Manager.handle_info({:EXIT, timer, :killed}, state))
 
     calls = JoinResetMockClient.get_calls(client)
     assert {:join_group, "g", "m"} in calls, "the stale member_id must be tried first"
@@ -188,6 +182,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
       assert_receive {:member_terminated, _, %{reason: {:client_died, :killed}}}
     end
 
+    test "a dead consumer supervisor emits {:consumer_supervisor_down, _}" do
+      Manager.terminate({:shutdown, {:consumer_supervisor_down, :killed}}, terminate_state())
+
+      assert_receive {:member_terminated, _, %{reason: {:consumer_supervisor_down, :killed}, terminal_class: :other}}
+    end
+
     test "a callback raise / give-up emits {:crashed, module}" do
       Manager.terminate({%RuntimeError{message: "boom"}, []}, terminate_state())
 
@@ -222,10 +222,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
     # proving the rejoin branch ran.
     setup do
       {:ok, client} = MockClient.start_link(%{join_group: {:error, :illegal_generation}})
-      {:ok, sup} = Supervisor.start_link([], strategy: :one_for_one)
       on_exit(fn -> stop_safely(client) end)
-      on_exit(fn -> stop_safely(sup) end)
-      %{client: client, sup: sup}
+      %{client: client}
     end
 
     defp recent_times(n) do
@@ -250,10 +248,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
 
     # A state wired for the rejoin path: the setup's failing-join client + a
     # supervisor, so a non-tripping crash reaches join and raises JoinGroupError.
-    defp rejoin_state(%{client: client, sup: sup}, overrides) do
+    defp rejoin_state(%{client: client}, overrides) do
       defaults = [
         client: client,
-        supervisor_pid: sup,
         topics: ["t"],
         session_timeout: 1000,
         session_timeout_padding: 0,
@@ -291,9 +288,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
 
       # Old timestamps are pruned, so this lone crash rejoins (failing join raises)
       # rather than tripping the bound.
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_info({:EXIT, timer, :killed}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_info({:EXIT, timer, :killed}, state))
     end
 
     test "does not trip while crashes stay at or below the budget", ctx do
@@ -301,9 +297,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
       state = rejoin_state(ctx, heartbeat_timer: timer, heartbeat_crash_times: recent_times(2))
 
       # 2 prior + this one = 3 = budget (not > budget) -> rejoin.
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_info({:EXIT, timer, :killed}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_info({:EXIT, timer, :killed}, state))
     end
 
     test "emits heartbeat_crash on each abnormal-crash rejoin (before terminal)", ctx do
@@ -322,9 +317,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
       timer = dead_pid()
       state = rejoin_state(ctx, heartbeat_timer: timer, heartbeat_crash_times: recent_times(1))
 
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_info({:EXIT, timer, :killed}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_info({:EXIT, timer, :killed}, state))
 
       # 1 prior + this crash = 2 within the window.
       assert_received {:heartbeat_crash, %{count: 1, crashes_in_window: 2},
@@ -341,9 +335,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
           heartbeat_crash_times: recent_times(50)
         )
 
-      assert_raise KafkaEx.JoinGroupError, fn ->
-        Manager.handle_info({:EXIT, timer, :killed}, state)
-      end
+      assert {:raised, %KafkaEx.JoinGroupError{}, _} =
+               rejoin_result(Manager.handle_info({:EXIT, timer, :killed}, state))
     end
   end
 end

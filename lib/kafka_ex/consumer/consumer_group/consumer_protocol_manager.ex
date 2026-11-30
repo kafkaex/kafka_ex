@@ -42,8 +42,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
          fails for, with any error, are skipped and the rest asked again). A
          partition whose topic name is unknown is never assigned: it stays
          pending and the lookup is retried with a backoff;
-       * partitions in both sets keep running and are moved to the new
-         member epoch with `KafkaEx.Consumer.GenConsumer.update_membership/3`;
+       * partitions in both sets keep running; every consumer reads the
+         member epoch from one shared `:atomics` at each commit and offset
+         fetch (`:member_epoch_ref`), so a new epoch reaches them at once;
        * then acknowledge: report the new owned set with an immediate
          heartbeat.
     4. **Leave** on shutdown: stop the consumers (they commit), then a
@@ -175,11 +176,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       lookups of topic ids whose name is unknown
     * `:leave_timeout_ms` - how long the leave heartbeat may take on
       shutdown; default `5_000`
-    * `:membership_update_timeout_ms` - timeout of each
-      `GenConsumer.update_membership/3` (it queues behind a fetch
-      long-poll); default `60_000`. A consumer that misses it is retried after
-      `:partition_restart_backoff_ms` and does not hold back the
-      acknowledgement of the assignment.
+    * `:membership_update_timeout_ms` - deprecated, accepted and validated
+      but has no effect: consumers read the member epoch instead of being
+      sent it.
 
   ## Supervision
 
@@ -216,15 +215,16 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   alias KafkaEx.API, as: KafkaExAPI
   alias KafkaEx.Client
+  alias KafkaEx.Client.RequestBudget
   alias KafkaEx.Cluster.ClusterMetadata
   alias KafkaEx.Config
   alias KafkaEx.Consumer.ConsumerGroup
   alias KafkaEx.Consumer.ConsumerGroup.Manager
-  alias KafkaEx.Consumer.GenConsumer
   alias KafkaEx.Consumer.GenConsumer.Supervisor, as: GenConsumerSupervisor
   alias KafkaEx.Messages.ApiVersions
   alias KafkaEx.Messages.ConsumerGroupHeartbeat
   alias KafkaEx.Messages.TopicPartitions
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Support.Retry
   alias KafkaEx.Telemetry
 
@@ -235,11 +235,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
     # owned: %{{topic_id, partition} => entry}, where entry is
     #   %{topic: name, pid: pid | nil, ref: reference | nil,
-    #     epoch: the member epoch the consumer holds (nil when not running),
     #     status: :running | :restarting | :starting | :stopped,
     #     crashes: consecutive abnormal exits, started_at: monotonic ms,
     #     token: restart timer token | :due (timer fired while out of the
-    #       target, restart when back) | nil, push_after: monotonic ms | nil}
+    #       target, restart when back) | nil}
     defstruct [
       :supervisor_pid,
       :client,
@@ -261,9 +260,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       :target,
       # The revoke / assign / lose in flight (one at a time).
       :op,
-      # The epoch push in flight. Separate from :op: it queues behind fetch
-      # long-polls and must not hold back a revoke.
-      :push,
+      # The member epoch every consumer reads at each commit and offset fetch.
+      :epoch_ref,
       :reconcile,
       :resolve_timer,
       # The Metadata-by-id lookup of unnamed topic ids in flight:
@@ -279,7 +277,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       # A heartbeat was requested while one was in flight: send it right
       # after the reply.
       heartbeat_pending: false,
-      # Consumer restarts in flight: %{monitor_ref => %{pid, key, epoch}}.
+      # Consumer restarts in flight: %{monitor_ref => %{pid, key}}.
       # Async like the assign: a consumer start can take long (its own client
       # connects to every bootstrap broker), and the manager must keep
       # heartbeating meanwhile.
@@ -313,8 +311,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     @type t :: %__MODULE__{}
   end
 
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
-  @heartbeat_api_key @protocol.api_key(:consumer_group_heartbeat)
+  @heartbeat_api_key KayrockProtocol.api_key(:consumer_group_heartbeat)
   # The first ConsumerGroupHeartbeat version of a GA (Kafka 4.0+) broker.
   @min_heartbeat_version 1
   # Java AbstractHeartbeatRequestManager.CONSUMER_PROTOCOL_NOT_SUPPORTED_MSG,
@@ -345,6 +342,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     topic_resolution_backoff_ms: 500,
     topic_resolution_max_backoff_ms: 10_000,
     leave_timeout_ms: 5_000,
+    # Deprecated: still validated, no effect since consumers read the shared epoch.
     membership_update_timeout_ms: 60_000
   }
   @manager_keys [
@@ -522,6 +520,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
         # KIP-1082: generated once and kept for the member's lifetime,
         # including join retries and rejoins (Java: memberId is final).
         member_id: KafkaExAPI.generate_member_id(),
+        epoch_ref: :atomics.new(1, signed: true),
         config: Map.new(@default_config, fn {key, default} -> {key, Keyword.get(opts, key, default)} end)
       }
 
@@ -671,15 +670,14 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
   # not once the whole batch has (an early exit would otherwise be seen as
   # :noproc and lose its reason). The worker sends these before its result.
   def handle_info({@async_started, ref, key, result}, %State{op: %{kind: :assign, ref: ref} = op} = state) do
-    {:noreply, apply_start(state, key, new_entry(op.names[key]), result, op.epoch)}
+    {:noreply, apply_start(state, key, new_entry(op.names[key]), result)}
   end
 
   def handle_info({@async_started, _stale, _key, _result}, state), do: {:noreply, state}
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %State{} = state)
       when (is_map(state.inflight) and state.inflight.ref == ref) or (is_map(state.op) and state.op.ref == ref) or
-             (is_map(state.push) and state.push.ref == ref) or (is_map(state.lookup) and state.lookup.ref == ref) or
-             is_map_key(state.starts, ref) do
+             (is_map(state.lookup) and state.lookup.ref == ref) or is_map_key(state.starts, ref) do
     async_finished(state, ref, reason)
   end
 
@@ -981,18 +979,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     Telemetry.emit_member_fenced(state.group_name, state.member_id, state.member_epoch, reason, lost)
     %State{} = state = state |> cancel_heartbeat() |> cancel_resolve() |> abort_lookup()
     state = %State{state | phase: :fenced, reconcile: nil}
-    step(abort_push(state))
+    step(state)
   end
-
-  # An epoch push is useless once fenced, and may be stuck behind a fetch
-  # long-poll: drop it.
-  defp abort_push(%State{push: %{pid: pid, ref: ref}} = state) do
-    Process.demonitor(ref, [:flush])
-    Process.exit(pid, :kill)
-    %State{state | push: nil}
-  end
-
-  defp abort_push(state), do: state
 
   defp abort_inflight(%State{inflight: %{pid: pid, ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
@@ -1026,13 +1014,11 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   # One step at a time: an async operation (revoke, assign, lose) ends with
   # step/1 again, which then works on the newest target. Order: revoke, then
-  # assign, then push the current epoch to the partitions kept, then
-  # acknowledge. A push in flight does not hold back a revoke or an assign
-  # (it can wait behind a fetch long-poll); the acknowledgement waits for it.
+  # assign, then acknowledge.
   defp step(%State{op: op} = state) when op != nil, do: {:noreply, state}
 
   # A restart in flight is waited for (restart_done/3 runs step/1 again):
-  # rejoining meanwhile would leave its consumer running at the old epoch.
+  # rejoining meanwhile would leave its consumer running.
   defp step(%State{phase: :fenced} = state) do
     case running_keys(state) do
       [] when map_size(state.starts) > 0 -> {:noreply, state}
@@ -1043,11 +1029,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   defp step(%State{phase: :stable, target: %MapSet{}} = state) do
     state = state |> resolve_topic_names() |> start_due_restarts()
-    revoked = state.owned |> Map.keys() |> Enum.reject(&MapSet.member?(state.target, &1))
+    revoked = revoked(state)
 
     cond do
+      # Shared only now: a consumer outside the target could still commit with it.
       revoked == [] ->
-        assign_or_push(state, pending_assign(state))
+        assign_or_acknowledge(share_epoch(state), pending_assign(state))
 
       # A revoked partition whose consumer is being restarted: wait for the
       # start (restart_done/3 runs step/1 again), then stop it. Reporting it
@@ -1062,19 +1049,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   defp step(state), do: {:noreply, state}
 
-  defp assign_or_push(%State{push: push} = state, []) when push != nil, do: {:noreply, state}
-
-  defp assign_or_push(state, []) do
-    case stale_epoch_keys(state) do
-      [] -> {:noreply, complete_reconciliation(state)}
-      stale -> {:noreply, start_push(state, stale)}
-    end
-  end
+  defp assign_or_acknowledge(state, []), do: {:noreply, complete_reconciliation(state)}
 
   # Revoke first: partitions are only assigned once the broker has the
   # reduced owned set (no report pending, none in flight carrying a larger
   # set). heartbeat_done/3 runs step/1 again.
-  defp assign_or_push(state, added) do
+  defp assign_or_acknowledge(state, added) do
     if revocation_reported?(state),
       do: {:noreply, start_assign(begin_reconcile(state), added)},
       else: {:noreply, state}
@@ -1112,15 +1092,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     |> Enum.reject(&Map.has_key?(state.owned, &1))
     |> Enum.filter(fn {topic_id, _} -> Map.has_key?(state.topic_names, topic_id) end)
     |> Enum.sort()
-  end
-
-  defp stale_epoch_keys(state) do
-    now = now_ms()
-
-    for {key, %{status: :running, epoch: epoch} = entry} <- state.owned,
-        epoch != state.member_epoch,
-        is_nil(entry.push_after) or entry.push_after <= now,
-        do: key
   end
 
   defp complete_reconciliation(%State{} = state) do
@@ -1202,8 +1173,17 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   defp abort_lookup(state), do: state
 
+  # The client directly, not KafkaEx.API.metadata/2: the API's bare error atom drops which ids failed.
+  defp metadata_by_ids(client, ids) do
+    Client.request(
+      client,
+      {:metadata, nil, [topic_ids: ids], 1},
+      RequestBudget.call_budget(Config.request_timeout(), Client.retry_count())
+    )
+  end
+
   defp lookup_topic_names(client, ids) do
-    case KafkaExAPI.metadata(client, topic_ids: ids) do
+    case metadata_by_ids(client, ids) do
       {:ok, %ClusterMetadata{} = metadata} ->
         names_from(metadata, ids)
 
@@ -1212,8 +1192,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       # code: ask again for the others, whatever the code, so one
       # unauthorized topic does not keep the rest unnamed (and unconsumed).
       {:error, %{error: error, metadata: %{topic_ids: failed}}} when is_list(failed) ->
-        if error != :unknown_topic_id,
-          do: Logger.warning("Metadata lookup of #{length(failed)} topic id(s) failed with #{inspect(error)}")
+        if error != :unknown_topic_id do
+          Logger.warning("Metadata lookup of #{length(failed)} topic id(s) failed with #{inspect(error)}")
+        end
 
         case ids -- failed do
           [] -> %{}
@@ -1341,11 +1322,17 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       end)
 
     names = Map.new(starts, fn {key, {topic, _}} -> {key, topic} end)
-    %State{state | op: %{kind: :assign, pid: pid, ref: ref, keys: keys, epoch: state.member_epoch, names: names}}
+    %State{state | op: %{kind: :assign, pid: pid, ref: ref, keys: keys, names: names}}
   end
 
-  defp start_membership(state),
-    do: [member_id: state.member_id, member_epoch: state.member_epoch, group_manager_pid: self()]
+  defp start_membership(state) do
+    [
+      member_id: state.member_id,
+      member_epoch: state.member_epoch,
+      member_epoch_ref: state.epoch_ref,
+      group_manager_pid: self()
+    ]
+  end
 
   # Restarts a crashed consumer in a monitored process: the start runs the
   # consumer's whole init inside the consumer supervisor (its own client
@@ -1357,7 +1344,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     supervisor = state.consumer_supervisor
     membership = start_membership(state)
     {pid, ref} = run_async(fn -> GenConsumerSupervisor.start_partition(supervisor, tp, membership) end)
-    start = %{pid: pid, key: key, epoch: state.member_epoch}
+    start = %{pid: pid, key: key}
 
     %State{
       state
@@ -1368,11 +1355,11 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   # A revoke or a fence waits for a restart in flight, so the entry is still
   # :starting here.
-  defp restart_done(%State{} = state, %{key: key, epoch: epoch}, outcome) do
+  defp restart_done(%State{} = state, %{key: key}, outcome) do
     case state.owned do
       %{^key => %{status: :starting} = entry} ->
         result = restart_result(state, entry, key, outcome)
-        step(apply_start(state, key, entry, result, epoch))
+        step(apply_start(state, key, entry, result))
 
       _ ->
         {:noreply, state}
@@ -1390,13 +1377,13 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     end
   end
 
-  defp apply_start(%State{} = state, key, entry, result, epoch) do
+  defp apply_start(%State{} = state, key, entry, result) do
     case result do
       {:ok, pid} ->
-        %State{state | owned: Map.put(state.owned, key, running_entry(entry, pid, epoch))}
+        %State{state | owned: Map.put(state.owned, key, running_entry(entry, pid))}
 
       {:error, {:already_started, pid}} ->
-        %State{state | owned: Map.put(state.owned, key, running_entry(entry, pid, epoch))}
+        %State{state | owned: Map.put(state.owned, key, running_entry(entry, pid))}
 
       # A failed start is not uptime: started_at is moved to now, so the
       # backoff keeps doubling while starts keep failing instead of falling
@@ -1407,16 +1394,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     end
   end
 
-  defp running_entry(entry, pid, epoch) do
-    %{
-      entry
-      | pid: pid,
-        ref: Process.monitor(pid),
-        epoch: epoch,
-        status: :running,
-        started_at: now_ms(),
-        push_after: nil
-    }
+  defp running_entry(entry, pid) do
+    %{entry | pid: pid, ref: Process.monitor(pid), status: :running, started_at: now_ms()}
   end
 
   defp new_entry(topic),
@@ -1424,34 +1403,11 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       topic: topic,
       pid: nil,
       ref: nil,
-      epoch: nil,
       status: :restarting,
       crashes: 0,
       started_at: now_ms(),
-      token: nil,
-      push_after: nil
+      token: nil
     }
-
-  # -- epoch push -------------------------------------------------------------
-
-  defp start_push(%State{} = state, keys) do
-    epoch = state.member_epoch
-    timeout = state.config.membership_update_timeout_ms
-    targets = Enum.map(keys, &{&1, state.owned[&1].pid})
-
-    {pid, ref} =
-      run_async(fn ->
-        targets
-        |> Task.async_stream(
-          fn {key, pid} -> {key, GenConsumer.update_membership(pid, [member_epoch: epoch], timeout)} end,
-          max_concurrency: max(length(targets), 1),
-          timeout: :infinity
-        )
-        |> Map.new(fn {:ok, result} -> result end)
-      end)
-
-    %State{state | push: %{pid: pid, ref: ref, epoch: epoch, targets: Map.new(targets)}}
-  end
 
   # -- operation results ------------------------------------------------------
 
@@ -1482,49 +1438,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     step(readopt(state, op))
   end
 
-  # A consumer that was restarted or stopped meanwhile (another pid) keeps
-  # its own epoch. One whose update failed (e.g. :timeout behind a long
-  # fetch) is retried after a backoff; it does not hold back the
-  # acknowledgement.
-  defp push_done(%State{} = state, push, {:op_result, results}) do
-    retry_at = now_ms() + state.config.partition_restart_backoff_ms
-
-    owned =
-      Enum.reduce(results, state.owned, fn {key, result}, owned ->
-        case owned do
-          %{^key => %{pid: pid} = entry} when pid == :erlang.map_get(key, push.targets) ->
-            Map.put(owned, key, pushed(entry, result, push.epoch, retry_at))
-
-          _ ->
-            owned
-        end
-      end)
-
-    if Enum.any?(results, fn {_key, result} -> result != :ok end),
-      do: Process.send_after(self(), :step, state.config.partition_restart_backoff_ms)
-
-    step(%State{state | owned: owned})
-  end
-
-  defp push_done(%State{} = state, push, reason) do
-    Logger.error("Member epoch update for #{state.group_name} died: #{inspect(reason)}")
-    retry_at = now_ms() + state.config.partition_restart_backoff_ms
-
-    owned =
-      Enum.reduce(push.targets, state.owned, fn {key, _pid}, owned ->
-        case owned do
-          %{^key => entry} -> Map.put(owned, key, %{entry | push_after: retry_at})
-          _ -> owned
-        end
-      end)
-
-    Process.send_after(self(), :step, state.config.partition_restart_backoff_ms)
-    step(%State{state | owned: owned})
-  end
-
-  defp pushed(entry, :ok, epoch, _retry_at), do: %{entry | epoch: epoch, push_after: nil}
-  defp pushed(entry, _error, _epoch, retry_at), do: %{entry | push_after: retry_at}
-
   # An assign's consumers that already started are owned and monitored.
   defp readopt(state, op) do
     keys = if op.kind == :assign, do: Enum.reject(op.keys, &Map.has_key?(state.owned, &1)), else: op.keys
@@ -1534,7 +1447,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       tp = {entry.topic, elem(key, 1)}
 
       case GenConsumerSupervisor.lookup_partition(acc.consumer_supervisor, tp) do
-        {:ok, pid} -> %State{acc | owned: Map.put(acc.owned, key, running_entry(entry, pid, entry.epoch || op[:epoch]))}
+        {:ok, pid} -> %State{acc | owned: Map.put(acc.owned, key, running_entry(entry, pid))}
         :error -> %State{acc | owned: Map.delete(acc.owned, key)}
       end
     end)
@@ -1595,7 +1508,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
   end
 
   defp mark_stopped(%State{} = state, key, entry) do
-    stopped = %{entry | pid: nil, ref: nil, epoch: nil, status: :stopped}
+    stopped = %{entry | pid: nil, ref: nil, status: :stopped}
     %State{state | owned: Map.put(state.owned, key, stopped)}
   end
 
@@ -1612,7 +1525,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     token = make_ref()
     Process.send_after(self(), {:restart_partition, key, token}, delay)
 
-    entry = %{entry | pid: nil, ref: nil, epoch: nil, status: :restarting, crashes: crashes, token: token}
+    entry = %{entry | pid: nil, ref: nil, status: :restarting, crashes: crashes, token: token}
     %State{state | owned: Map.put(state.owned, key, entry)}
   end
 
@@ -1635,7 +1548,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     state = await_inflight(state, state.config.leave_timeout_ms)
     lost = state.fatal or state.phase == :fenced
     keepalive = start_keepalive(state)
-    state = state |> cancel_heartbeat() |> abort_push() |> abort_inflight() |> abort_lookup()
+    state = state |> cancel_heartbeat() |> abort_inflight() |> abort_lookup()
     timeout = consumer_shutdown(state.consumer_opts) + @terminate_margin
 
     # An assign and restarts in flight finish first (bounded by consumer
@@ -1647,6 +1560,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     deadline = now_ms() + timeout
     state = if match?(%{kind: :assign}, state.op), do: await_op(state, timeout), else: state
     state = await_starts(state, deadline)
+    # An epoch that arrived during an op is shared here, unless a consumer outside the target would commit with it.
+    if match?(%State{phase: :stable, target: %MapSet{}}, state) and revoked(state) == [], do: share_epoch(state)
     stop_all_consumers(state, lost)
     await_op(state, timeout)
     stop_keepalive(keepalive)
@@ -1694,6 +1609,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
       interval = max(state.heartbeat_interval_ms || 0, 1)
       group = state.group_name
+      epoch_ref = state.epoch_ref
 
       first =
         case state.heartbeat_timer do
@@ -1701,7 +1617,9 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
           nil -> interval
         end
 
-      spawn_monitor(fn -> keepalive_loop(client, group, opts, min(first, interval), interval) end)
+      # Linked: a manager killed before stop_keepalive/1 must not leave it heartbeating forever.
+      loop = fn -> keepalive_loop(client, group, opts, epoch_ref, min(first, interval), interval) end
+      Process.spawn(loop, [:link, :monitor])
     end
   end
 
@@ -1730,7 +1648,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
   defp inflight_reply(%State{phase: :stable} = state, {:ok, %ConsumerGroupHeartbeat{} = reply}) do
     interval = if reply.heartbeat_interval_ms > 0, do: reply.heartbeat_interval_ms, else: state.heartbeat_interval_ms
     epoch = if reply.member_epoch > 0, do: reply.member_epoch, else: state.member_epoch
-    %State{state | member_epoch: epoch, heartbeat_interval_ms: interval}
+    share_epoch(%State{state | member_epoch: epoch, heartbeat_interval_ms: interval})
   end
 
   defp inflight_reply(%State{} = state, {:error, reason}) do
@@ -1760,7 +1678,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   defp inflight_reply(state, _result), do: state
 
-  defp keepalive_loop(client, group, opts, delay, interval) do
+  defp keepalive_loop(client, group, opts, epoch_ref, delay, interval) do
     Process.sleep(delay)
 
     case send_heartbeat(client, group, opts) do
@@ -1768,14 +1686,15 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
       # the broker expects the member's current epoch.
       {:ok, %ConsumerGroupHeartbeat{member_epoch: epoch, heartbeat_interval_ms: next}} ->
         opts = if epoch > 0, do: Keyword.put(opts, :member_epoch, epoch), else: opts
+        :atomics.put(epoch_ref, 1, opts[:member_epoch])
         next = if next > 0, do: next, else: interval
-        keepalive_loop(client, group, opts, next, next)
+        keepalive_loop(client, group, opts, epoch_ref, next, next)
 
       {:error, reason} ->
         # Retried as heartbeat_error/2 retries; fenced or terminal: the
         # member is gone, nothing to keep alive.
         if reason == :topic_authorization_failed or Retry.consumer_group_heartbeat_retryable?(reason),
-          do: keepalive_loop(client, group, opts, interval, interval),
+          do: keepalive_loop(client, group, opts, epoch_ref, interval, interval),
           else: :ok
     end
   end
@@ -1929,11 +1848,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     op_done(%State{state | op: nil}, op, outcome)
   end
 
-  defp async_finished(%State{push: %{ref: ref} = push} = state, ref, outcome) do
-    Process.demonitor(ref, [:flush])
-    push_done(%State{state | push: nil}, push, outcome)
-  end
-
   defp async_finished(%State{lookup: %{ref: ref}} = state, ref, outcome) do
     Process.demonitor(ref, [:flush])
     lookup_done(%State{state | lookup: nil}, outcome)
@@ -1950,6 +1864,13 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
   defp topic_partition(state, {_topic_id, partition} = key), do: {state.owned[key].topic, partition}
 
   defp topic_partition_for(state, {topic_id, partition}), do: {Map.fetch!(state.topic_names, topic_id), partition}
+
+  defp revoked(%State{} = state), do: state.owned |> Map.keys() |> Enum.reject(&MapSet.member?(state.target, &1))
+
+  defp share_epoch(%State{epoch_ref: ref, member_epoch: epoch} = state) do
+    :atomics.put(ref, 1, epoch)
+    state
+  end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
 end

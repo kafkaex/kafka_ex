@@ -16,6 +16,7 @@ ExUnit.configure(
 # No type_check for NetworkClient: connect/4 takes bare socket options (:binary) its Keyword.t() typespec rejects.
 Mimic.copy(KafkaEx.Network.NetworkClient)
 Mimic.copy(KafkaEx.Client, type_check: true)
+Mimic.copy(Kayrock.ErrorCode)
 
 ExUnit.start()
 

@@ -2,6 +2,7 @@ defmodule KafkaEx.Client.ConnectionRegistryTest do
   use KafkaEx.TestSupport.PinCase, async: false
 
   alias KafkaEx.Client.ConnectionRegistry
+  alias KafkaEx.Client.ConnectionStateMachine
   alias KafkaEx.Client.Supervisor, as: ClientSupervisor
   alias KafkaEx.Messages.RecordMetadata
 
@@ -77,6 +78,30 @@ defmodule KafkaEx.Client.ConnectionRegistryTest do
     assert [{^key, new}] = :ets.lookup(ctx.table, key)
     assert new != conn
     assert length(requests(ctx.fake, :fetch)) == 2
+  end
+
+  test "retain stops with :metadata_update every connection to a broker outside the list and keeps the rest", ctx do
+    watch_close(ctx.host)
+    {:ok, kept} = ConnectionRegistry.connect(ctx.registry, {ctx.host, 9092, :data}, 5_000)
+    {:ok, gone} = ConnectionRegistry.connect(ctx.registry, {ctx.host, 9093, :metadata}, 5_000)
+    {:ok, _versions} = ConnectionStateMachine.connect(gone, 5_000)
+    ref = Process.monitor(gone)
+
+    :ok = ConnectionRegistry.retain(ctx.registry, [{ctx.host, 9092}])
+
+    assert_receive {:DOWN, ^ref, :process, ^gone, :normal}, 2_000
+    assert_receive {:pin_closed, %{port: 9093, reason: :metadata_update}}, 2_000
+    assert Process.alive?(kept)
+  end
+
+  test "retain with no brokers stops nothing", ctx do
+    {:ok, conn} = ConnectionRegistry.connect(ctx.registry, {ctx.host, 9093, :data}, 5_000)
+
+    ref = Process.monitor(conn)
+
+    :ok = ConnectionRegistry.retain(ctx.registry, [])
+
+    refute_receive {:DOWN, ^ref, :process, ^conn, _reason}, 200
   end
 
   defp wait_for(condition), do: KafkaEx.TestHelpers.wait_for_value(condition, & &1, 10, 300)

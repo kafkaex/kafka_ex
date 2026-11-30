@@ -198,8 +198,10 @@ defmodule KafkaEx.Consumer.GenConsumer do
   OffsetFetch v9+ carrying `member_id`/`member_epoch` and commits with
   OffsetCommit v9+ `generation_id_or_member_epoch = member_epoch` (no
   generation id). Without `:member_epoch` (classic groups) both requests are
-  exactly as before. The owner (see `KafkaEx.Consumer.GenConsumer.Supervisor`)
-  moves a running consumer to a new epoch with `update_membership/3`.
+  exactly as before. A consumer given `:member_epoch_ref` (as
+  `KafkaEx.Consumer.ConsumerGroup` does) reads the member's current epoch from
+  it at every OffsetCommit and OffsetFetch; otherwise its owner moves it to a
+  new epoch with `update_membership/3`.
 
   The broker validates the membership on both requests (Kafka 4.4
   `ConsumerGroup.validateOffsetFetch` / `validateOffsetCommit`):
@@ -207,8 +209,9 @@ defmodule KafkaEx.Consumer.GenConsumer do
     * Startup OffsetFetch rejected with `:stale_member_epoch` (OffsetFetch
       needs the member's exact current epoch): the consumer stays up without
       an offset and retries with an exponential backoff from
-      `:load_offsets_retry_backoff_ms` (at least 100 ms, capped at 30 s, one warning), or at
-      once when `update_membership/3` delivers the current epoch.
+      `:load_offsets_retry_backoff_ms` (at least 100 ms, capped at 30 s, one warning), or
+      as soon as the epoch moves (`:member_epoch_ref` within 100 ms, or
+      `update_membership/3` at once).
     * Startup OffsetFetch rejected with `:unknown_member_id` or
       `:fenced_member_epoch` (the group no longer knows or has fenced the
       member): the consumer casts `{:rejoin_required, reason, member_epoch}`
@@ -292,13 +295,13 @@ defmodule KafkaEx.Consumer.GenConsumer do
 
   * **KIP-848 `:stale_member_epoch`** (only when `:member_epoch` is set) —
     the epoch the commit was built with is no longer accepted for the
-    partition, e.g. `update_membership/3` arrived while the commit was in
-    flight, or the partition is being revoked. A commit already sent keeps
+    partition, e.g. the epoch moved while the commit was in flight, or the
+    partition is being revoked. A commit already sent keeps
     the epoch it was built with. The error is logged and reported as
     `:transient`; the consumer keeps running and the offsets stay acked.
     Resending with the same epoch would fail the same way, so no commit is
     sent for one `:commit_interval` (threshold and `:sync_commit` included)
-    unless `update_membership/3` arrives first; the next commit (or the one
+    unless the epoch moves first; the next commit (or the one
     on shutdown) sends them with the current epoch. Revocation itself is the group manager's job.
 
   * **Retryable** — `:rebalance_in_progress` (broker-signalled; the next
@@ -373,6 +376,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
           | {:member_id, binary()}
           | {:generation_id, integer()}
           | {:member_epoch, non_neg_integer()}
+          | {:member_epoch_ref, :atomics.atomics_ref()}
           | {:group_manager_pid, pid()}
           | {:max_records, pos_integer() | nil}
           | {:client_rack, String.t()}
@@ -565,6 +569,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
       :generation_id,
       # KIP-848 consumer-protocol member epoch; nil for classic groups.
       :member_epoch,
+      :member_epoch_ref,
       :current_offset,
       :committed_offset,
       :acked_offset,
@@ -576,12 +581,10 @@ defmodule KafkaEx.Consumer.GenConsumer do
       :fetch_retry_at,
       :fetch_failing_since,
       # KIP-848: monotonic ms before which a startup OffsetFetch rejected with
-      # :stale_member_epoch is retried (nil = not waiting); update_membership/3
-      # clears it.
+      # :stale_member_epoch is retried (nil = not waiting); a new epoch ends it.
       :load_offsets_retry_at,
       # KIP-848: monotonic ms before which no commit is sent after one was
-      # rejected with :stale_member_epoch (nil = no backoff);
-      # update_membership/3 clears it.
+      # rejected with :stale_member_epoch (nil = no backoff); a new epoch ends it.
       :commit_retry_at,
       # :max_records - most records handed to one handle_message_set/2 call
       # (nil = the whole fetched set).
@@ -609,6 +612,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
             member_id: binary() | nil,
             generation_id: integer() | nil,
             member_epoch: non_neg_integer() | nil,
+            member_epoch_ref: :atomics.atomics_ref() | nil,
             current_offset: integer() | nil,
             committed_offset: integer() | nil,
             acked_offset: integer() | nil,
@@ -706,6 +710,11 @@ defmodule KafkaEx.Consumer.GenConsumer do
 
   * `:member_epoch` - KIP-848 member epoch (int32 `>= 0`; requires a binary
     `:member_id`). See "KIP-848 membership" in the moduledoc.
+
+  * `:member_epoch_ref` - an `:atomics` (index 1) holding the member's current
+    epoch, read at every OffsetCommit and OffsetFetch instead of
+    `:member_epoch`, which is still required (set by
+    `KafkaEx.Consumer.ConsumerGroup`).
 
   * `:group_manager_pid` - the process told about errors only a rejoin can
     fix (`{:rejoin_required, reason, generation_id_or_member_epoch}` cast).
@@ -815,7 +824,9 @@ defmodule KafkaEx.Consumer.GenConsumer do
   Keys that are not given keep their current value. Returns `:ok` once the
   new membership is in the consumer's state: every commit and OffsetFetch the
   consumer *starts* after this returns uses it. A consumer waiting out a
-  `:stale_member_epoch` on its startup OffsetFetch retries it at once.
+  `:stale_member_epoch` on its startup OffsetFetch retries it at once. A
+  consumer started with `:member_epoch_ref` takes its epoch from it at every
+  request, so a `:member_epoch` given here lasts only until the next one.
 
   A commit that is already in flight when the update arrives (including its
   retries) completes with the membership it was built with; the consumer
@@ -897,14 +908,17 @@ defmodule KafkaEx.Consumer.GenConsumer do
   def valid_max_records?(nil), do: true
   def valid_max_records?(max_records), do: is_integer(max_records) and max_records > 0
 
-  # Without :member_epoch (classic) nothing is checked, as before. With one,
-  # the member id is required too (KIP-848 commits and fetches carry both).
+  # Without :member_epoch (classic) nothing is checked, as before; a shared
+  # epoch needs one too. With one, the member id is required too (KIP-848
+  # commits and fetches carry both).
   defp valid_start_membership?(opts) do
     case Keyword.get(opts, :member_epoch) do
-      nil -> true
-      epoch -> valid_member_epoch?(epoch) and is_binary(Keyword.get(opts, :member_id))
+      nil -> not Keyword.has_key?(opts, :member_epoch_ref)
+      epoch -> valid_member_epoch?(epoch) and is_binary(opts[:member_id]) and valid_epoch_ref?(opts[:member_epoch_ref])
     end
   end
+
+  defp valid_epoch_ref?(ref), do: is_nil(ref) or is_reference(ref)
 
   defp do_init(consumer_module, group_name, topic, partition, opts) do
     commit_interval =
@@ -962,6 +976,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
           generation_id: generation_id,
           member_id: member_id,
           member_epoch: member_epoch,
+          member_epoch_ref: Keyword.get(opts, :member_epoch_ref),
           max_records: Keyword.get(opts, :max_records),
           fetch_options: fetch_options,
           api_versions: api_versions,
@@ -1095,10 +1110,10 @@ defmodule KafkaEx.Consumer.GenConsumer do
         %State{current_offset: nil, last_commit: nil} = state
       ) do
     # Any inbound message re-arms this at timeout 0; honour the stale-epoch
-    # retry deadline (update_membership/3 clears it).
+    # retry deadline (a new epoch ends it).
     case load_offsets_retry_remaining(state) do
       0 -> load_offsets_cycle(state)
-      remaining -> {:noreply, state, remaining}
+      remaining -> {:noreply, state, epoch_wait(state, remaining)}
     end
   end
 
@@ -1409,12 +1424,14 @@ defmodule KafkaEx.Consumer.GenConsumer do
   # way if resent with the same epoch. Like Java's CommitRequestManager (it
   # retries a stale-epoch commit only once a newer epoch is known), wait a
   # full commit interval, threshold and :sync_commit included, unless
-  # update_membership/3 clears the wait first. Offsets stay acked; the
+  # the epoch moves first. Offsets stay acked; the
   # commit after the wait (or terminate/2) carries them.
   defp handle_commit(sync_status, %State{commit_retry_at: retry_at} = state) when is_integer(retry_at) do
-    if :erlang.monotonic_time(:milli_seconds) < retry_at,
-      do: {:noreply, state},
-      else: handle_commit(sync_status, %State{state | commit_retry_at: nil})
+    if :erlang.monotonic_time(:milli_seconds) < retry_at and not epoch_moved?(state) do
+      {:noreply, state}
+    else
+      handle_commit(sync_status, %State{state | commit_retry_at: nil})
+    end
   end
 
   defp handle_commit(:sync_commit, %State{} = state), do: commit(state)
@@ -1450,7 +1467,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
   end
 
   defp commit(state) do
-    commit_with_retry(state)
+    commit_with_retry(with_current_epoch(state))
   end
 
   # Single-shot commit used only by terminate/2 — no retries, no on-retry
@@ -1473,6 +1490,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
 
     opts =
       state
+      |> with_current_epoch()
       |> commit_membership_opts()
       |> VersionHelper.maybe_put_api_version(api_versions, :offset_commit)
 
@@ -1653,15 +1671,6 @@ defmodule KafkaEx.Consumer.GenConsumer do
     Telemetry.emit_commit_failed(state.group, state.topic, state.partition, state.acked_offset, kind, error)
   end
 
-  # Test seam. Allows the test suite to exercise handle_commit_error without
-  # mocking KafkaExAPI.commit_offset/5. Arg order matches handle_commit_error
-  # (error, state) rather than the state-first convention, because this seam
-  # is purely a 1:1 passthrough.
-  @doc false
-  @spec commit_for_test(Retry.error(), State.t()) ::
-          {:noreply, State.t()} | {:stop, term(), State.t()}
-  def commit_for_test(error, state), do: handle_commit_error(error, state)
-
   # OffsetFetch errors that reject the member itself (KIP-848 only).
   @membership_rejections [:stale_member_epoch, :unknown_member_id, :fenced_member_epoch]
 
@@ -1720,7 +1729,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
   end
 
   defp load_offsets_cycle(%State{} = state) do
-    case load_offsets(state) do
+    case load_offsets(with_current_epoch(state)) do
       %State{} = loaded ->
         {:noreply,
          %State{
@@ -1733,16 +1742,15 @@ defmodule KafkaEx.Consumer.GenConsumer do
       {:membership_rejected, :stale_member_epoch, %State{} = state} ->
         # The epoch this consumer was given is not the member's current one
         # (OffsetFetch needs an exact match), e.g. it moved on between the
-        # owner starting the consumer and this fetch. The owner delivers the
-        # current one with update_membership/3, which retries at once; until
-        # then retry with an exponential backoff (capped).
+        # owner starting the consumer and this fetch. A new epoch retries at
+        # once; until then retry with an exponential backoff (capped).
         count = state.load_offsets_stale_count + 1
         delay = stale_epoch_backoff_ms(count)
 
         Logger.log(
           if(count == 1, do: :warning, else: :debug),
           "Committed offset fetch for #{state.topic}/#{state.partition} rejected with :stale_member_epoch " <>
-            "(member_epoch=#{state.member_epoch}, attempt #{count}); waiting for a membership update, " <>
+            "(member_epoch=#{state.member_epoch}, attempt #{count}); waiting for a new epoch, " <>
             "retrying in #{delay} ms"
         )
 
@@ -1752,7 +1760,7 @@ defmodule KafkaEx.Consumer.GenConsumer do
             load_offsets_retry_at: :erlang.monotonic_time(:milli_seconds) + delay
         }
 
-        {:noreply, state, delay}
+        {:noreply, state, epoch_wait(state, delay)}
 
       {:membership_rejected, reason, %State{} = state} ->
         # The group no longer knows this member (session expired) or fenced
@@ -1772,8 +1780,21 @@ defmodule KafkaEx.Consumer.GenConsumer do
 
   defp load_offsets_retry_remaining(%State{load_offsets_retry_at: nil}), do: 0
 
-  defp load_offsets_retry_remaining(%State{load_offsets_retry_at: retry_at}),
-    do: max(retry_at - :erlang.monotonic_time(:milli_seconds), 0)
+  defp load_offsets_retry_remaining(%State{load_offsets_retry_at: retry_at} = state) do
+    if epoch_moved?(state), do: 0, else: max(retry_at - :erlang.monotonic_time(:milli_seconds), 0)
+  end
+
+  defp with_current_epoch(%State{member_epoch_ref: nil} = state), do: state
+  defp with_current_epoch(%State{member_epoch_ref: ref} = state), do: %State{state | member_epoch: :atomics.get(ref, 1)}
+
+  defp epoch_moved?(%State{member_epoch_ref: nil}), do: false
+  defp epoch_moved?(%State{member_epoch_ref: ref, member_epoch: epoch}), do: :atomics.get(ref, 1) != epoch
+
+  @epoch_poll_ms 100
+
+  # No message tells a waiting consumer that the shared epoch moved, so it looks again this often.
+  defp epoch_wait(%State{member_epoch_ref: nil}, ms), do: ms
+  defp epoch_wait(_state, ms), do: min(ms, @epoch_poll_ms)
 
   # committed_offset after a reset that is not committed yet: never equal to
   # an acked offset (>= 0), so the next commit sends it.

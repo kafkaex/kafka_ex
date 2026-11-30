@@ -28,10 +28,10 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
   alias KafkaEx.Client.State
   alias KafkaEx.Cluster.Broker
   alias KafkaEx.Network.NetworkClient
+  alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Support.Retry
   alias KafkaEx.Telemetry
 
-  @protocol Application.compile_env(:kafka_ex, :protocol, KafkaEx.Protocol.KayrockProtocol)
   @idle_jitter 0.2
   @max_correlation_id 2_147_483_647
   @reconnect_base_ms 100
@@ -107,6 +107,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
         connectors: [],
         setup_deadline: nil,
         outage: nil,
+        auth_error: nil,
         attempted?: false,
         spans: %{},
         # The armed liveness deadline, kept so a request costs O(1) however many others are in flight.
@@ -212,8 +213,8 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
     recv_error(:closed, data)
   end
 
-  def handle_event(:info, {:DOWN, ref, :process, _pid, reason}, _state, %{owner_ref: ref} = data) do
-    stopped(if(reason == {:shutdown, :init_error}, do: :init_error, else: :shutdown), data)
+  def handle_event(:info, {:DOWN, ref, :process, _pid, _reason}, _state, %{owner_ref: ref} = data) do
+    stopped(:shutdown, data)
   end
 
   def handle_event(:info, {:EXIT, _pid, _reason}, _state, _data), do: :keep_state_and_data
@@ -265,7 +266,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
         :keep_state_and_data
 
       {[waiter], waiting} ->
-        {:keep_state, window_ran_out(%{data | waiting: waiting}), [{:reply, waiter.from, not_connected()}]}
+        {:keep_state, window_ran_out(%{data | waiting: waiting}), [{:reply, waiter.from, waiter_error(data)}]}
     end
   end
 
@@ -310,7 +311,8 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
 
   defp answer_waiters(data, answer?) do
     {answered, waiting} = Enum.split_with(data.waiting, answer?)
-    actions = Enum.flat_map(answered, &[{:reply, &1.from, not_connected()}, cancel({:window, &1.ref})])
+    reply = waiter_error(data)
+    actions = Enum.flat_map(answered, &[{:reply, &1.from, reply}, cancel({:window, &1.ref})])
     {actions, %{data | waiting: waiting}}
   end
 
@@ -392,18 +394,23 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
 
   defp exchange_api_versions(data, remaining) do
     {id, _data} = next_id(data)
-    request = %{@protocol.build_request(:api_versions, 0, []) | correlation_id: id, client_id: data.opts.client_id}
 
-    with :ok <- NetworkClient.write(data.socket, @protocol.serialize_request(request)),
+    request = %{
+      KayrockProtocol.build_request(:api_versions, 0, [])
+      | correlation_id: id,
+        client_id: data.opts.client_id
+    }
+
+    with :ok <- NetworkClient.write(data.socket, KayrockProtocol.serialize_request(request)),
          {:ok, frame} <- NetworkClient.read(data.socket, remaining) do
       parse_api_versions(frame, id, request)
     end
   end
 
   defp parse_api_versions(<<id::32-signed, _::binary>> = frame, id, request) do
-    {response, _rest} = @protocol.response_deserializer(request).(frame)
+    {response, _rest} = KayrockProtocol.response_deserializer(request).(frame)
 
-    case @protocol.parse_response(:api_versions, response) do
+    case KayrockProtocol.parse_response(:api_versions, response) do
       {:ok, api_versions} -> {:ok, State.api_version_ranges(api_versions)}
       {:error, error} -> {:error, error}
     end
@@ -420,7 +427,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
         data = stop_span(data, :connection, %{success: true})
         replies = for from <- data.connectors, do: {:reply, from, {:ok, data.api_versions}}
         stable = {{:timeout, :stable}, data.opts.stable_period, nil}
-        data = %{data | connectors: [], outage: nil}
+        data = %{data | connectors: [], outage: nil, auth_error: nil}
         {:next_state, :connected, data, replies ++ [stable, {:next_event, :internal, :flush}]}
 
       {:error, reason} ->
@@ -441,6 +448,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
   end
 
   defp setup_failed(reason, data) do
+    data = %{data | auth_error: auth_error(reason)}
     close_gate(data.reconnect_backoff, key(data), now())
     data = data |> close_socket(nil) |> stop_span(:auth, %{result: :error, error: unwrap(reason)})
     data = stop_span(data, :connection, %{success: false, error: unwrap(reason)})
@@ -537,7 +545,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
   defp version_refused?(dispatch, api_versions), do: not negotiated?(dispatch.info, api_versions)
 
   defp negotiated?({operation, version}, api_versions) do
-    in_range?(Map.get(api_versions, @protocol.api_key(operation)), version)
+    in_range?(Map.get(api_versions, KayrockProtocol.api_key(operation)), version)
   end
 
   defp in_range?({min, max}, version), do: version >= min and version <= max
@@ -563,7 +571,7 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
 
   # A request that cannot be encoded is the caller's fault, not the socket's: nothing is written or closed.
   defp serialize(request) do
-    {:ok, @protocol.serialize_request(request)}
+    {:ok, KayrockProtocol.serialize_request(request)}
   catch
     kind, reason -> {:exception, kind, reason, __STACKTRACE__}
   end
@@ -786,6 +794,20 @@ defmodule KafkaEx.Client.ConnectionStateMachine do
 
   defp expired?(dispatch), do: now() >= dispatch.deadline
   defp not_connected, do: {:error, :not_connected, @meta0}
+
+  # A refused password or token reaches the caller as itself, not as a missing broker.
+  defp waiter_error(%{auth_error: nil}), do: not_connected()
+  defp waiter_error(%{auth_error: error}), do: {:error, error, @meta0}
+
+  # Only a SASL verdict is kept; a network or token-provider failure during SASL stays a down broker.
+  defp auth_error({:auth, {:auth_failed, error}}), do: broker_verdict(error)
+  defp auth_error({:auth, {:auth_failed, error, _message, _session_ms}}), do: broker_verdict(error)
+  defp auth_error({:auth, {:handshake_failed, error}}), do: broker_verdict(error)
+  defp auth_error({:auth, error}), do: if(Retry.sasl_error?(error), do: error)
+  defp auth_error(_reason), do: nil
+
+  defp broker_verdict(error), do: if(Retry.sasl_error?(error), do: error, else: :sasl_authentication_failed)
+
   defp cancel(name), do: {{:timeout, name}, :cancel}
   defp key(data), do: {data.host, data.port}
   defp peer(data), do: "#{inspect(data.host)}:#{inspect(data.port)}"

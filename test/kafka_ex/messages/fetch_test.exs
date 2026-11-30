@@ -199,6 +199,16 @@ defmodule KafkaEx.Messages.FetchTest do
       assert filtered.last_offset == nil
     end
 
+    test "keeps the order of the records it keeps and takes the highest offset, not the last" do
+      records = Enum.map([5, 3, 8, 6], &Record.build(offset: &1, value: "v"))
+      fetch = Fetch.build(topic: "t", partition: 0, records: records, high_watermark: 10)
+
+      filtered = Fetch.filter_from_offset(fetch, 5)
+
+      assert Enum.map(filtered.records, & &1.offset) == [5, 8, 6]
+      assert filtered.last_offset == 8
+    end
+
     test "handles already empty records" do
       fetch = Fetch.build(topic: "test_topic", partition: 0, records: [], high_watermark: 10)
       filtered = Fetch.filter_from_offset(fetch, 5)

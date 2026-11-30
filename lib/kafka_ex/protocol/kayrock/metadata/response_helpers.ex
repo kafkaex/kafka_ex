@@ -10,6 +10,8 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers do
   alias KafkaEx.Cluster.Topic
   alias Kayrock.ErrorCode
 
+  require Logger
+
   @doc """
   Converts a Kayrock Metadata response to ClusterMetadata.
   """
@@ -28,7 +30,9 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers do
 
     {:ok, cluster_metadata}
   rescue
-    e -> {:error, {:parse_error, e}}
+    e ->
+      Logger.warning("Metadata response could not be parsed: #{Exception.message(e)}")
+      {:error, Error.build(:parse_error, %{exception: e})}
   end
 
   @doc """
@@ -180,20 +184,6 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers do
         error != :no_error,
         into: %{} do
       {name, error}
-    end
-  end
-
-  @doc """
-  Checks if the metadata response contains any errors.
-  """
-  @spec check_for_errors(map()) :: :ok | {:error, term}
-  def check_for_errors(response) do
-    response.topics
-    |> Enum.reject(&(ErrorCode.code_to_atom(&1.error_code) == :no_error))
-    |> Enum.map(&{&1.name, ErrorCode.code_to_atom(&1.error_code)})
-    |> case do
-      [] -> :ok
-      errors -> {:error, {:topic_errors, errors}}
     end
   end
 end

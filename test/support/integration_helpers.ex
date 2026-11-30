@@ -5,7 +5,6 @@ defmodule KafkaEx.IntegrationHelpers do
 
   alias KafkaEx.API
   alias KafkaEx.Client
-  alias KafkaEx.Client.Error
   alias KafkaEx.Client.NodeSelector
   alias KafkaEx.Protocol.KayrockProtocol
   alias KafkaEx.Test.KayrockFixtures, as: Fixtures
@@ -78,7 +77,7 @@ defmodule KafkaEx.IntegrationHelpers do
 
   defp do_wait_for_topic_unknown(client, topic_name, deadline) do
     case API.metadata(client, [topic_name], []) do
-      {:error, %Error{error: :unknown_topic_or_partition}} = unknown ->
+      {:error, :unknown_topic_or_partition} = unknown ->
         unknown
 
       other ->

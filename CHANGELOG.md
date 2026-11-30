@@ -35,6 +35,9 @@
   `GenConsumer.start_link/5` return `{:error, :invalid_max_records}` and
   `ConsumerGroup.start_link/4` return `{:error, {:invalid_option, :invalid_max_records}}`. The
   `[:kafka_ex, :consumer, :process]` span's `message_count` is the chunk size.
+* `GenConsumer` option `:member_epoch_ref`: an `:atomics` holding the member's current epoch, read at
+  every OffsetCommit and OffsetFetch (requires `:member_epoch` and `:member_id`). `ConsumerGroup` passes
+  it to the consumers of a consumer-protocol (KIP-848) member.
 
 ### Changed
 
@@ -87,8 +90,8 @@
 * **`KafkaEx.API.metadata/2,3` and `KafkaEx.API.api_versions/2` try the next broker.** Each call walks
   the known brokers in random order until one answers, instead of asking one random broker. A walk in which
   no broker answers is repeated, up to three attempts with the usual delays between them. When every
-  attempt fails after a broker was sent the request, the result is `{:error, :broker_failed}` (an
-  `%KafkaEx.Client.Error{error: :broker_failed}` from `metadata/2,3`) instead of the last broker's error.
+  attempt fails after a broker was sent the request, the result is `{:error, :broker_failed}` instead of
+  the last broker's error.
   A walk in which no broker was sent the request ends on `:no_broker`, and one in which every broker that
   was sent the request timed out ends on `:timeout`, as does one the deadline cuts short.
 * **`KafkaEx.API.create_topics/4` and `KafkaEx.API.delete_topics/4` follow a controller move.** When the
@@ -106,6 +109,24 @@
   the metadata role starts a connection process for each broker (sockets open only when a broker is
   tried). A broker's unparsable answer no longer logs a warning; the walk still moves on to the next
   broker and the result is unchanged.
+* **`KafkaEx.API.produce/5` and `produce_one/5` with `partition: nil` take the partition count from
+  the client's metadata.** They ask the broker only for a topic the client has no metadata for, instead
+  of on every call. Partitions added to a topic are seen after the next periodic refresh
+  (`metadata_update_interval`), as in the Java producer. `KafkaEx.API.topics_metadata/2,3` still asks
+  the broker on every call. A topic deleted since the last refresh gives `{:error, :no_broker}` on
+  the first call, as with an explicit partition, and `{:error, :topic_not_found}` on the next one.
+* **Turning a decoded fetch response into `Fetch` / `Record` structs costs about a quarter of the CPU it did.**
+  Records are built as structs directly instead of through `Record.build/1`, and `Fetch.filter_from_offset/2`
+  filters and finds the last offset in one pass: for a 500-record response this step went from about 38,800 to
+  10,700 reductions (121 to 37 µs) in a local measurement. Kayrock's wire decoding is not affected. The results
+  are unchanged.
+
+* **`KafkaEx.API.describe_group/3`, `metadata/2,3` and `list_groups/2` return errors as a bare atom**, like every
+  other `KafkaEx.API` function: `{:error, :coordinator_not_available}`. Before, `describe_group/3` could return
+  `{:error, {group_id, atom}}` or `{:error, %KafkaEx.Client.Error{}}`, `metadata/2,3` returned
+  `{:error, %KafkaEx.Client.Error{}}` for broker and transport errors (with the unknown topics or topic ids in its
+  `metadata`), and `list_groups/2` returned `{:error, {:node_error, node_id, reason}}`. The unknown topics and the
+  failing broker are no longer part of the error.
 
 ### Removed
 
@@ -117,9 +138,64 @@
   builders (now one `RequestBuilder.build/3`), the `KafkaEx.Client.ResponseParser.*_response` functions that
   only called the protocol's `parse_response` (use `KafkaEx.Protocol.KayrockProtocol.parse_response/2,3`),
   and `KafkaEx.Client.RequestContext`.
+* `KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers.check_for_errors/1`, which nothing called, was removed.
+* The undocumented compile-time setting `config :kafka_ex, :protocol` was removed; the client always calls
+  `KafkaEx.Protocol.KayrockProtocol`.
+
+### Deprecated
+
+* The `ConsumerGroup` option `:membership_update_timeout_ms` (consumer protocol) has no effect. It is still
+  accepted and validated. The consumers of a KIP-848 member now read the member epoch from one shared value
+  at every OffsetCommit and OffsetFetch, so the group manager no longer sends it to each consumer with
+  `GenConsumer.update_membership/3`. A commit after an epoch bump carries the new epoch at once instead of
+  waiting behind the consumer's fetch long-poll. `update_membership/3` is unchanged for consumers started
+  without `:member_epoch_ref`.
 
 ### Fixed
 
+* **A broker that refuses SASL authentication answers with the SASL error, not `:no_broker`.** A request sent
+  to one broker whose SASL authentication failed (wrong or revoked password, rejected token) ended with
+  `{:error, :no_broker}`. It now ends with the broker's verdict, such as `{:error, :sasl_authentication_failed}`,
+  or one of the client's SASL configuration errors `:plain_requires_tls`, `:missing_token_provider` and
+  `:invalid_token`, as `usage-rules.md` documents. Retries are unchanged: the SASL errors are retried wherever
+  `:no_broker` was, so consumers and consumer groups still ride out a refusal (for example during a credential
+  rotation). A broker that cannot be reached and other client-side failures, for example a network failure
+  during SASL, an unreachable token provider or MSK IAM without AWS credentials, still give `:no_broker`, and
+  requests that try several brokers (metadata, ApiVersions, coordinator lookup) still give
+  `:no_broker` when every broker fails.
+* **`KafkaEx.API.metadata/2,3` no longer crashes its caller when a Metadata reply fails to convert.**
+  The reply parser rescued the failure into a shape the client did not handle, so the caller's
+  process crashed with `CaseClauseError`. That failure is now returned as `{:error, :parse_error}`.
+* **A classic consumer group member that stops on its own commits before it leaves the group.**
+  When the member stopped after an error, it sent LeaveGroup first and its consumers made their
+  final commits afterwards, which the broker rejected, so the partitions' next owner processed
+  those messages again. The member now stops its consumers first, then leaves the group.
+* **A classic consumer group stopped during a rebalance stops in time and leaves the group.** The
+  member ran JoinGroup and SyncGroup inside its own process and started and stopped its consumers
+  through the group's supervisor, so a stop that came during a rebalance waited the whole 25 s
+  shutdown and was killed before LeaveGroup; the partitions then waited `session_timeout` to move.
+  Join and sync now run in a linked helper process and the member owns its consumer supervisor.
+  A stop during a join waits for it (at most 15 s, as the join holds the coordinator connection)
+  and leaves with the member id the join returned, so a member stopped on its first join leaves
+  the group too. The member answers
+  `ConsumerGroup.generation_id/1` and the other queries during a rebalance, with the values of the
+  generation it is leaving, and the join-retry and SyncGroup-retry backoffs no longer block it. The
+  classic group's supervisor no longer has a `:consumer` child; a consumer supervisor that gives
+  up stops the member with `{:shutdown, {:consumer_supervisor_down, reason}}`, reported by
+  `member_terminated` as `{:consumer_supervisor_down, reason}`.
+  LeaveGroup is best effort: the member waits at most 5 s for its reply (it waited up to the
+  request budget), and its child `shutdown:` is its consumers' `:shutdown` plus those 5 s and a
+  5 s margin, never under the old 25 s, so a long consumer drain is not cut off.
+* **A KIP-848 member that stops during an assignment commits with its newest epoch.** An epoch the
+  broker sent while consumers were still starting reached the consumers only once the assignment
+  finished, so a stop in that window made the final commits with the previous epoch, which a
+  broker without KIP-1251 rejects. The member now hands the newest epoch to its consumers before
+  it stops them, unless one of them owns a partition the broker already took away.
+* **A KIP-848 group member killed while it shuts down no longer leaves its shutdown heartbeat
+  running.** The process that keeps the member in the group while its consumers stop was not
+  linked to the member, so a member killed in that window (e.g. after its shutdown timeout) left it
+  retrying heartbeats forever; with a client the member does not own, it kept a member the broker
+  saw as alive, holding partitions nobody consumed. It now dies with the member.
 * **`required_compression: [:zstd]` no longer requires `ezstd` on OTP 28+.** The boot check
   accepted only `ezstd`, so a client on OTP 28+ without it failed to start, although Kayrock
   uses the stdlib `:zstd` module there. The check now passes when `:zstd` or `:ezstd` loads.

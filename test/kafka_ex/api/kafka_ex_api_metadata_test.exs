@@ -194,15 +194,14 @@ defmodule KafkaEx.APIMetadataTest do
                KafkaExAPI.metadata(client, ["bad-topic"], [])
     end
 
-    test "a broker error keeps its %KafkaEx.Client.Error{} details (e.g. the unknown topic ids)" do
-      # The @spec allows Client.Error.t(); normalising to an atom would drop topic_ids.
+    test "a broker error is returned as its bare atom" do
       error = %KafkaEx.Client.Error{error: :unknown_topic_id, metadata: %{topic_ids: [<<1::128>>]}}
 
       {:ok, client} =
         MockClient.start_link(%{cluster_metadata: build_empty_cluster_metadata(), metadata_response: {:error, error}})
 
-      assert {:error, ^error} = KafkaExAPI.metadata(client, topic_ids: [<<1::128>>])
-      assert {:error, ^error} = KafkaExAPI.metadata(client, nil, topic_ids: [<<1::128>>])
+      assert KafkaExAPI.metadata(client, topic_ids: [<<1::128>>]) == {:error, :unknown_topic_id}
+      assert KafkaExAPI.metadata(client, nil, topic_ids: [<<1::128>>]) == {:error, :unknown_topic_id}
     end
   end
 

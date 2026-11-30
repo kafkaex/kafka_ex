@@ -1,7 +1,6 @@
 defmodule KafkaEx.Pins.Issue445PinTest do
   use KafkaEx.TestSupport.PinCase, async: false
 
-  alias KafkaEx.Client.Error
   alias KafkaEx.TestSupport.FakeTransport.Wire
 
   @moduletag pin_set: :invariant
@@ -15,7 +14,7 @@ defmodule KafkaEx.Pins.Issue445PinTest do
     FakeTransport.hold(fake, :metadata)
 
     {timed_out, _log} = with_log(fn -> API.metadata(client, ["b"], []) end)
-    assert {:error, %Error{error: :timeout}} = timed_out
+    assert timed_out == {:error, :timeout}
 
     FakeTransport.release(fake, :metadata)
 

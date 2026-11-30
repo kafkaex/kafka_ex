@@ -89,8 +89,9 @@ defmodule KafkaEx.Protocol.Kayrock.Fetch.ResponseHelpers do
     |> Enum.flat_map(fn record_batch ->
       timestamp_type = extract_timestamp_type_from_batch(record_batch)
 
+      # A struct literal: Record.build/1's keyword lookups were most of a fetch's parse cost.
       Enum.map(record_batch.records, fn record ->
-        Record.build(
+        %Record{
           offset: record.offset,
           key: record.key,
           value: record.value,
@@ -99,11 +100,16 @@ defmodule KafkaEx.Protocol.Kayrock.Fetch.ResponseHelpers do
           headers: convert_headers(record.headers),
           attributes: record.attributes,
           topic: topic,
-          partition: partition
-        )
+          partition: partition,
+          serialized_key_size: serialized_size(record.key),
+          serialized_value_size: serialized_size(record.value)
+        }
       end)
     end)
   end
+
+  defp serialized_size(binary) when is_binary(binary), do: byte_size(binary)
+  defp serialized_size(_), do: -1
 
   defp control_batch?(%{attributes: attributes}) when is_integer(attributes) do
     (attributes &&& @control_batch_flag) != 0

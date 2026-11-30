@@ -12,7 +12,7 @@ defmodule KafkaEx.Integration.ConsumerGroupRejoinTest do
   loop against a live broker and verifies consumers resume correctly.
 
   The GenConsumer self-stop + :transient restart path (B5) is covered by
-  unit tests in gen_consumer_commit_test.exs.
+  unit tests in gen_consumer_membership_test.exs.
   """
   use ExUnit.Case, async: false
   @moduletag :consumer_group

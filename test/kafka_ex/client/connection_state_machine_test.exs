@@ -226,7 +226,7 @@ defmodule KafkaEx.Client.ConnectionStateMachineTest do
       assert log =~ "SASL authentication failed for broker #{inspect(host)}:#{port()}: :plain_requires_tls"
     end
 
-    test "a refused OAUTHBEARER token fails the handshake after the %x01, writes no request and keeps the backoff" do
+    test "a refused OAUTHBEARER token fails the handshake after the %x01, answers with the SASL error and keeps the backoff" do
       %{fake: fake, host: host} = start_fake()
       watch_close(host)
       FakeTransport.respond(fake, :sasl_authenticate, &FakeTransport.oauthbearer_refusal/1)
@@ -235,7 +235,7 @@ defmodule KafkaEx.Client.ConnectionStateMachineTest do
 
       {result, _log} = with_log(fn -> dispatch(conn, request(:produce), wait?: false) end)
 
-      assert result == {:error, :not_connected, %{bytes_sent: 0, bytes_received: 0}}
+      assert result == {:error, :sasl_authentication_failed, %{bytes_sent: 0, bytes_received: 0}}
       assert_receive {:closed, %{reason: :auth_error}}, 1_000
 
       assert Enum.map(FakeTransport.requests(fake), & &1.api) ==
@@ -243,6 +243,25 @@ defmodule KafkaEx.Client.ConnectionStateMachineTest do
 
       assert [{_address, next_at, 1}] = :ets.lookup(backoff, {host, port()})
       assert next_at - started >= 75
+    end
+
+    test "a token provider that cannot be reached answers :not_connected, as a down broker does" do
+      %{fake: fake, host: host} = start_fake()
+      %{conn: conn} = start_connection(fake, host, port(), :data, auth: oauthbearer(fn -> {:error, :econnrefused} end))
+
+      {result, _log} = with_log(fn -> dispatch(conn, request(:produce), wait?: false) end)
+
+      assert result == {:error, :not_connected, %{bytes_sent: 0, bytes_received: 0}}
+    end
+
+    test "a broker refusal with an error code SASL does not name answers :sasl_authentication_failed" do
+      %{fake: fake, host: host} = start_fake()
+      FakeTransport.respond(fake, :sasl_authenticate, %{error_code: 99, error_message: "no", auth_bytes: ""})
+      %{conn: conn} = start_connection(fake, host, port(), :data, auth: oauthbearer())
+
+      {result, _log} = with_log(fn -> dispatch(conn, request(:produce), wait?: false) end)
+
+      assert result == {:error, :sasl_authentication_failed, %{bytes_sent: 0, bytes_received: 0}}
     end
 
     test "fresh credentials are read on every connect" do
@@ -1322,25 +1341,22 @@ defmodule KafkaEx.Client.ConnectionStateMachineTest do
       assert_receive {:closed, %{reason: :shutdown}}, 1_000
     end
 
-    test "a connection stops when its owner dies, closing with :shutdown, or with :init_error for a {:shutdown, :init_error} exit",
-         %{fake: fake, host: host} do
-      for {exit_reason, close} <- [{:kill, :shutdown}, {{:shutdown, :init_error}, :init_error}] do
-        owner = spawn(fn -> receive do: (:never -> :ok) end)
+    test "a connection stops when its owner dies, closing with :shutdown", %{fake: fake, host: host} do
+      owner = spawn(fn -> receive do: (:never -> :ok) end)
 
-        args = %{
-          args(fake, host, port(), :metadata, ConnectionStateMachine.reconnect_backoff_table(), [])
-          | client: owner
-        }
+      args = %{
+        args(fake, host, port(), :metadata, ConnectionStateMachine.reconnect_backoff_table(), [])
+        | client: owner
+      }
 
-        conn = start_supervised!(%{ConnectionStateMachine.child_spec(args) | id: make_ref()})
-        monitor = Process.monitor(conn)
-        {:ok, _versions} = ConnectionStateMachine.connect(conn, 5_000)
+      conn = start_supervised!(%{ConnectionStateMachine.child_spec(args) | id: make_ref()})
+      monitor = Process.monitor(conn)
+      {:ok, _versions} = ConnectionStateMachine.connect(conn, 5_000)
 
-        Process.exit(owner, exit_reason)
+      Process.exit(owner, :kill)
 
-        assert_receive {:closed, %{reason: ^close}}, 1_000
-        assert_receive {:DOWN, ^monitor, :process, ^conn, :normal}, 1_000
-      end
+      assert_receive {:closed, %{reason: :shutdown}}, 1_000
+      assert_receive {:DOWN, ^monitor, :process, ^conn, :normal}, 1_000
     end
 
     test "format_status redacts the secrets fun and queued requests", %{fake: fake, host: host} do

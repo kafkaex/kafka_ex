@@ -218,6 +218,26 @@ defmodule KafkaEx.Support.RetryTest do
       assert Retry.transient_error?(:no_broker)
     end
 
+    test "a SASL refusal is transient and ridden out wherever :no_broker was" do
+      for error <- [
+            :sasl_authentication_failed,
+            :unsupported_sasl_mechanism,
+            :illegal_sasl_state,
+            :plain_requires_tls,
+            :missing_token_provider,
+            :invalid_token
+          ] do
+        assert Retry.transient_error?(error), inspect(error)
+        assert Retry.fetch_retryable?(error), inspect(error)
+        assert Retry.consumer_group_recoverable?(error), inspect(error)
+        assert Retry.consumer_group_heartbeat_retryable?(error), inspect(error)
+        assert Retry.data_plane_retryable?(error), inspect(error)
+        assert Retry.commit_retryable?(error), inspect(error)
+        assert Retry.consumer_group_retryable?(error), inspect(error)
+        assert Retry.coordinator_connection_error?(error), inspect(error)
+      end
+    end
+
     test "econnreset is transient" do
       assert Retry.transient_error?(:econnreset)
     end

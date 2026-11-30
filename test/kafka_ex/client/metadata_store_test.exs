@@ -1,6 +1,7 @@
 defmodule KafkaEx.Client.MetadataStoreTest do
   use KafkaEx.TestSupport.StoreCase, async: false
 
+  alias KafkaEx.Client.ConnectionRegistry
   alias KafkaEx.Client.MetadataStore.Round
   alias KafkaEx.Cluster.Broker
   alias KafkaEx.Cluster.ClusterMetadata
@@ -136,7 +137,7 @@ defmodule KafkaEx.Client.MetadataStoreTest do
       FakeTransport.subscribe(ctx.fake)
       FakeTransport.hold(ctx.fake, :metadata)
       [current | _] = MetadataStore.candidates(store, 1_000)
-      {:ok, conn} = MetadataStore.connection(store, current, 1_000)
+      {:ok, conn} = metadata_connection(store, current)
 
       task = Task.async(fn -> with_log(fn -> MetadataStore.refresh(store, refresh(["pin"]), 5_000) end) end)
       assert_receive {:fake_transport, :request, %{api: :metadata, node_id: first}}, 1_000
@@ -270,30 +271,31 @@ defmodule KafkaEx.Client.MetadataStoreTest do
   end
 
   describe "connections" do
-    test "the store's :metadata connections stop when the store dies", ctx do
+    test "the store's :metadata connection is the registry's", ctx do
+      %{store: store, registry: registry} = start_store(ctx)
+      await!(store)
+      table = ConnectionRegistry.table(registry, 1_000)
+
+      assert [{_key, conn}] = :ets.lookup(table, {ctx.host, 9092, :metadata})
+      assert {:ok, ^conn} = ConnectionRegistry.connect(registry, {ctx.host, 9092, :metadata}, 1_000)
+    end
+
+    test "a killed store leaves its :metadata connection to the restarted store", ctx do
       watch_close(ctx.host)
-      %{store: store} = start_store(ctx)
+      %{store: store, supervisor: supervisor} = start_store(ctx)
       await!(store)
       monitor = Process.monitor(store)
 
       Process.exit(store, :kill)
 
       assert_receive {:DOWN, ^monitor, :process, ^store, :killed}, 1_000
-      assert_receive {:pin_closed, %{reason: :shutdown, port: 9092}}, 2_000
+      restarted = restarted_store(supervisor, store)
+      assert {:ok, _} = MetadataStore.refresh(restarted, refresh(["pin"]), 5_000)
+      refute_received {:pin_closed, _}
+      assert [%{port: 9092, role: :metadata}] = FakeTransport.connects(ctx.fake)
     end
 
-    test "connection/3 hands out a store-owned :metadata connection and reuses it", ctx do
-      %{store: store} = start_store(ctx)
-      await!(store)
-
-      {:ok, conn} = MetadataStore.connection(store, {ctx.host, 9093}, 1_000)
-      assert {:ok, ^conn} = MetadataStore.connection(store, {ctx.host, 9093}, 1_000)
-      assert {:ok, _versions} = ConnectionStateMachine.connect(conn, 5_000)
-
-      assert [{9092, :metadata}, {9093, :metadata}] = Enum.map(FakeTransport.connects(ctx.fake), &{&1.port, &1.role})
-    end
-
-    test "while the connection supervisor restarts the store answers without a connection, and connects once it is back",
+    test "while the connection supervisor restarts there is no :metadata connection, and one starts once it is back",
          ctx do
       %{store: store, supervisor: supervisor} = start_store(ctx, bootstrap: [9092], store: @quiet)
       await!(store)
@@ -301,16 +303,15 @@ defmodule KafkaEx.Client.MetadataStoreTest do
 
       {{connection, refreshed}, _log} =
         with_log(fn ->
-          {MetadataStore.connection(store, {ctx.host, 9093}, 1_000),
-           MetadataStore.refresh(store, refresh(["pin"]), 5_000)}
+          {metadata_connection(store, {ctx.host, 9093}), MetadataStore.refresh(store, refresh(["pin"]), 5_000)}
         end)
 
-      assert connection == {:ok, nil}
+      assert connection == :restarting
       assert {:error, _not_connected} = refreshed
       assert ClientSupervisor.metadata_store(supervisor) == store
 
       {:ok, _supervisor} = Supervisor.restart_child(supervisor, :connections)
-      assert {:ok, conn} = MetadataStore.connection(store, {ctx.host, 9093}, 1_000)
+      assert {:ok, conn} = metadata_connection(store, {ctx.host, 9093})
       assert is_pid(conn)
     end
 
@@ -333,24 +334,26 @@ defmodule KafkaEx.Client.MetadataStoreTest do
       assert ClientSupervisor.metadata_store(supervisor) == store
     end
 
-    test "a connection that fails to start crashes the store", ctx do
-      %{store: store} = start_store(ctx, bootstrap: [9092], store: @quiet)
+    test "a connection that fails to start crashes the registry, which takes the store along", ctx do
+      %{store: store, registry: registry} = start_store(ctx, bootstrap: [9092], store: @quiet)
       await!(store)
-      monitor = Process.monitor(store)
+      registry_ref = Process.monitor(registry)
+      store_ref = Process.monitor(store)
 
       fail_connection_start()
 
-      {exit, _log} = with_log(fn -> catch_exit(MetadataStore.connection(store, {ctx.host, 9093}, 1_000)) end)
+      {exit, _log} = with_log(fn -> catch_exit(metadata_connection(store, {ctx.host, 9093})) end)
 
       assert {{{:case_clause, {:error, _}}, [_ | _]}, _call} = exit
-      assert_receive {:DOWN, ^monitor, :process, ^store, {{:case_clause, {:error, _}}, [_ | _]}}, 1_000
+      assert_receive {:DOWN, ^registry_ref, :process, ^registry, {{:case_clause, {:error, _}}, [_ | _]}}, 1_000
+      assert_receive {:DOWN, ^store_ref, :process, ^store, :shutdown}, 1_000
     end
 
     test "a broker that leaves the snapshot has its :metadata connection stopped with :metadata_update", ctx do
       watch_close(ctx.host)
       %{store: store} = start_store(ctx)
       await!(store)
-      {:ok, conn} = MetadataStore.connection(store, {ctx.host, 9093}, 1_000)
+      {:ok, conn} = metadata_connection(store, {ctx.host, 9093})
       {:ok, _versions} = ConnectionStateMachine.connect(conn, 5_000)
       monitor = Process.monitor(conn)
       FakeTransport.respond(ctx.fake, :metadata, layout(ctx.host, [{1, 9092}], %{"pin" => [1, 1]}).reply)
@@ -416,7 +419,7 @@ defmodule KafkaEx.Client.MetadataStoreTest do
 
       candidates =
         for port <- [9092, 9093] do
-          {:ok, conn} = MetadataStore.connection(store, {ctx.host, port}, 1_000)
+          {:ok, conn} = metadata_connection(store, {ctx.host, port})
           {{ctx.host, port}, conn}
         end
 
@@ -454,7 +457,7 @@ defmodule KafkaEx.Client.MetadataStoreTest do
         if :counters.get(answered, 1) <= 2, do: leaderless, else: led
       end)
 
-      {:ok, conn} = MetadataStore.connection(store, {ctx.host, 9092}, 1_000)
+      {:ok, conn} = metadata_connection(store, {ctx.host, 9092})
       spec = round_spec([{{ctx.host, 9092}, conn}], request_opts: [topics: ["fresh"]], ladder_delay: 300)
       spec = %{spec | deadline: System.monotonic_time(:millisecond) + Round.bound(spec)}
 
@@ -499,14 +502,13 @@ defmodule KafkaEx.Client.MetadataStoreTest do
   end
 
   describe "internal state" do
-    test "format_status redacts the secrets fun", ctx do
+    test "the store's status holds no connection secrets", ctx do
       %{store: store} = start_store(ctx)
       await!(store)
 
       {:status, ^store, _module, [_dictionary, _running, _parent, _debug, items]} = :sys.get_status(store)
       [{~c"State", {_state, data}}] = items |> Keyword.get_values(:data) |> List.last()
 
-      assert data.connection.secrets == :redacted
       refute inspect(data, limit: :infinity, printable_limit: :infinity) =~ "#Function"
     end
 
@@ -589,6 +591,17 @@ defmodule KafkaEx.Client.MetadataStoreTest do
       },
       Map.new(overrides)
     )
+  end
+
+  defp restarted_store(supervisor, old) do
+    KafkaEx.TestHelpers.wait_for_value(
+      fn -> ClientSupervisor.metadata_store(supervisor) end,
+      &(&1 not in [nil, old]),
+      10,
+      300
+    )
+
+    ClientSupervisor.metadata_store(supervisor)
   end
 
   defp freshness(store), do: :sys.get_state(store) |> elem(1) |> Map.fetch!(:freshness)

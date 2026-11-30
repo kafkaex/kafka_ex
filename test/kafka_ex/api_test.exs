@@ -482,6 +482,18 @@ defmodule KafkaEx.APITest do
 
       assert {:error, :group_not_found} = KafkaEx.API.describe_group(client, "unknown-group")
     end
+
+    test "returns a bare error atom for a group error, as describe_consumer_group/3 does" do
+      {:ok, client} = MockClient.start_link(%{describe_groups: {:error, {"g", :coordinator_not_available}}})
+
+      assert KafkaEx.API.describe_group(client, "g") == {:error, :coordinator_not_available}
+    end
+
+    test "returns a bare error atom for a client error" do
+      {:ok, client} = MockClient.start_link(%{describe_groups: {:error, %KafkaEx.Client.Error{error: :no_broker}}})
+
+      assert KafkaEx.API.describe_group(client, "g") == {:error, :no_broker}
+    end
   end
 
   describe "list_groups/2" do
@@ -531,7 +543,7 @@ defmodule KafkaEx.APITest do
       assert node_ids == [0, 1, 2]
     end
 
-    test "is all-or-nothing: any broker error aborts with {:node_error, node_id, reason}", %{
+    test "is all-or-nothing: any broker error aborts with that error", %{
       cluster: cluster
     } do
       {:ok, client} =
@@ -544,8 +556,7 @@ defmodule KafkaEx.APITest do
           }
         })
 
-      assert KafkaEx.API.list_groups(client) ==
-               {:error, {:node_error, 2, :coordinator_not_available}}
+      assert KafkaEx.API.list_groups(client) == {:error, :coordinator_not_available}
     end
 
     test "halts the fan-out on the first broker error and skips remaining brokers", %{
@@ -561,8 +572,7 @@ defmodule KafkaEx.APITest do
           }
         })
 
-      assert KafkaEx.API.list_groups(client) ==
-               {:error, {:node_error, 0, :coordinator_not_available}}
+      assert KafkaEx.API.list_groups(client) == {:error, :coordinator_not_available}
 
       node_ids =
         client

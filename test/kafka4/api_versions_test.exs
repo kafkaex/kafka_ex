@@ -149,8 +149,7 @@ defmodule KafkaEx.Kafka4.ApiVersionsTest do
     test "an unknown topic id is reported, not returned as empty success", %{client: client} do
       unknown = :crypto.strong_rand_bytes(16)
 
-      assert {:error, %KafkaEx.Client.Error{error: :unknown_topic_id, metadata: %{topic_ids: [^unknown]}}} =
-               API.metadata(client, nil, topic_ids: [unknown])
+      assert API.metadata(client, nil, topic_ids: [unknown]) == {:error, :unknown_topic_id}
     end
   end
 

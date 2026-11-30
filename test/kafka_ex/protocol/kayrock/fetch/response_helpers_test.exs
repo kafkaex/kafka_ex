@@ -143,6 +143,39 @@ defmodule KafkaEx.Protocol.Kayrock.Fetch.ResponseHelpersTest do
       assert rec2.timestamp_type == :log_append_time
     end
 
+    test "builds RecordBatch records exactly as Record.build/1 does, sizes and nil fields included" do
+      kayrock_records = [
+        %Kayrock.RecordBatch.Record{offset: 7, key: "k", value: "value", timestamp: 5, attributes: 0, headers: []},
+        %Kayrock.RecordBatch.Record{offset: 8, key: nil, value: nil, timestamp: 6, attributes: 0, headers: nil},
+        %Kayrock.RecordBatch.Record{
+          offset: 9,
+          key: "",
+          value: "v",
+          timestamp: 7,
+          attributes: 0,
+          headers: [%Kayrock.RecordBatch.RecordHeader{key: "h", value: nil}]
+        }
+      ]
+
+      expected =
+        for r <- kayrock_records do
+          Record.build(
+            offset: r.offset,
+            key: r.key,
+            value: r.value,
+            timestamp: r.timestamp,
+            timestamp_type: :log_append_time,
+            headers: ResponseHelpers.convert_headers(r.headers),
+            attributes: r.attributes,
+            topic: "t",
+            partition: 3
+          )
+        end
+
+      batch = %Kayrock.RecordBatch{attributes: 8, records: kayrock_records}
+      assert ResponseHelpers.convert_records([batch], "t", 3) == expected
+    end
+
     test "drops control batches (transaction markers) so they are not surfaced as messages" do
       record_batches = [
         # control batch (attributes bit 5 / 0x20 set) — a transaction commit/abort

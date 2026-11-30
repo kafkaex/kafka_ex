@@ -191,7 +191,7 @@ defmodule KafkaEx.Pins.MetadataStorePinTest do
     {result, _log} = with_log(fn -> API.metadata(client, ["gone", "other"], []) end)
     {:ok, cached} = API.cluster_metadata(client)
 
-    assert {:error, %KafkaEx.Client.Error{error: :unknown_topic_or_partition, metadata: %{topics: ["gone"]}}} = result
+    assert {:error, :unknown_topic_or_partition} = result
     assert Map.has_key?(cached.topics, "other")
   end
 

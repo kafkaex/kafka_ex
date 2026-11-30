@@ -108,9 +108,13 @@ defmodule KafkaEx.Messages.Fetch do
   """
   @spec filter_from_offset(t(), non_neg_integer()) :: t()
   def filter_from_offset(%__MODULE__{} = fetch, offset) do
-    filtered = Enum.filter(fetch.records, &(&1.offset >= offset))
-    last = compute_last_offset(filtered, nil)
-    %{fetch | records: filtered, last_offset: last}
+    {kept, last} =
+      Enum.reduce(fetch.records, {[], nil}, fn
+        %{offset: at} = record, {kept, last} when at >= offset -> {[record | kept], max(at, last || at)}
+        %{offset: _}, acc -> acc
+      end)
+
+    %{fetch | records: Enum.reverse(kept), last_offset: last}
   end
 
   # Private helpers

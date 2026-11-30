@@ -86,6 +86,20 @@ with `:first_available` wait for each broker's connection, up to
 skipping a broker that is not connected yet. A broker that cannot be reached
 can cost up to `:connect_timeout` before the next one is tried.
 
+## `produce` with `partition: nil` sees new partitions after the periodic refresh
+
+`produce/5` and `produce_one/5` with `partition: nil` take the partition count
+from the client's metadata and ask the broker only for a topic the client has no
+metadata for. Partitions added to a topic are used after the next periodic
+refresh (`:metadata_update_interval`, default 30 s), not on the next call. A topic
+deleted since the last refresh gives `{:error, :no_broker}` on the first call, as
+with an explicit partition, and `{:error, :topic_not_found}` on the next one.
+
+A client that only produces and has no `:initial_topics` loads and refreshes the
+metadata of every topic in the cluster, because a produce does not add its topic
+to the refreshed set. Pass `initial_topics: [...]` at startup to refresh only
+those topics.
+
 ## Clients on other nodes
 
 `KafkaEx.API` called with a client on another node runs the request on that
@@ -95,6 +109,48 @@ calls from an upgraded node to a client there raise `{:exception, :undef, _}`.
 An older node calling a client on an upgraded node gets
 `{:error, :unsupported_call}`. Both last until every node that calls another
 node's client is upgraded.
+
+## `:membership_update_timeout_ms` has no effect
+
+The consumers of a consumer-protocol (KIP-848) group read the member epoch at
+every commit instead of being sent it, so the `ConsumerGroup` option
+`:membership_update_timeout_ms` no longer does anything. It is still accepted;
+remove it from your configuration at your convenience.
+
+## A broker that refuses SASL authentication answers with the SASL error
+
+A request sent to one broker whose SASL authentication fails now ends with the
+broker's verdict, for example `{:error, :sasl_authentication_failed}`, or one of
+the client's SASL configuration errors `:plain_requires_tls`,
+`:missing_token_provider` and `:invalid_token`, instead of `{:error, :no_broker}`.
+Other client-side SASL failures still give `:no_broker`. Retries are unchanged,
+and consumers and consumer groups ride it out as before. Code that matched `:no_broker` to detect wrong
+credentials should match the SASL error instead.
+
+## `describe_group/3`, `metadata/2,3` and `list_groups/2` return a bare error atom
+
+Every `KafkaEx.API` function now returns `{:error, atom}`. Update code that
+matched the old shapes:
+
+```elixir
+# describe_group/3
+{:error, {_group_id, reason}}                    # before
+{:error, %KafkaEx.Client.Error{error: reason}}   # before
+{:error, reason}                                  # now
+
+# metadata/2,3
+{:error, %KafkaEx.Client.Error{error: :unknown_topic_or_partition, metadata: %{topics: unknown}}}  # before
+{:error, :unknown_topic_or_partition}                                                             # now
+{:error, %KafkaEx.Client.Error{error: :unknown_topic_id, metadata: %{topic_ids: ids}}}            # before
+{:error, :unknown_topic_id}                                                                       # now
+
+# list_groups/2
+{:error, {:node_error, node_id, reason}}         # before
+{:error, reason}                                  # now
+```
+
+The unknown topics or topic ids (`metadata`) and the failing broker
+(`list_groups`) are no longer returned.
 
 # Upgrading to KafkaEx 1.2.0
 
@@ -448,6 +504,9 @@ default 3s). Two consequences for that window:
     member's partitions then wait `session_timeout` to redistribute (static
     members, KIP-345, intentionally skip LeaveGroup anyway). Raise the group's
     child `shutdown:` if graceful mid-rebalance leave matters for your deploys.
+
+Since 1.3.0 the manager runs JoinGroup and SyncGroup in a linked helper process, so it answers these
+calls during a rebalance and a stop during a rebalance no longer waits for the join.
 
 ## Consumer-group defaults aligned with Kafka 3.0
 
