@@ -65,6 +65,13 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpersTest do
                ResponseHelpers.to_cluster_metadata(response)
     end
 
+    test "logs the exception a parse_error hides from the caller" do
+      log = ExUnit.CaptureLog.capture_log(fn -> ResponseHelpers.to_cluster_metadata(%{topics: []}) end)
+
+      assert log =~ "Metadata response could not be parsed"
+      assert log =~ "key :brokers not found"
+    end
+
     test "returns parse_error for non-list brokers" do
       response = %{brokers: "not a list", topics: []}
 

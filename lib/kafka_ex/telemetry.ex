@@ -227,14 +227,15 @@ defmodule KafkaEx.Telemetry do
     won't come back. `reason` distinguishes the cause: `:fenced_instance_id` /
     `:group_authorization_failed` (terminal), `{:crashed, module}` (an uncaught
     exception or give-up raise), `{:error, atom}` (an unrecoverable heartbeat
-    error), `{:client_died, term}`, or `{:crash_loop, term}` (the heartbeat
+    error), `{:client_died, term}`, `{:consumer_supervisor_down, term}` (a classic
+    member's consumer supervisor died), or `{:crash_loop, term}` (the heartbeat
     crashed repeatedly within the configured window and the member gave up — see
     `crash_rejoin_max_restarts` / `crash_rejoin_window_ms`). `terminal_class` is a
     flat, low-cardinality atom (`:fenced | :auth | :crash_loop | :crashed |
     :error | :client_died | :other`) derived from `reason` — tag alerts on it
     rather than on `reason`, whose tuple shape carries an unbounded inner term.
     * Measurements: `%{count: 1}`
-    * Metadata: `%{group_id: binary(), member_id: binary(), reason: atom() | {:crashed, module()} | {:error, atom()} | {:client_died, term()} | {:crash_loop, term()}, terminal_class: atom()}`
+    * Metadata: `%{group_id: binary(), member_id: binary(), reason: atom() | {:crashed, module()} | {:error, atom()} | {:client_died, term()} | {:consumer_supervisor_down, term()} | {:crash_loop, term()}, terminal_class: atom()}`
 
   * `[:kafka_ex, :consumer, :heartbeat_crash]` - Emitted each time a member's
     heartbeat process dies abnormally and the member rejoins in place. NOT
@@ -722,9 +723,9 @@ defmodule KafkaEx.Telemetry do
   abnormal, operator-actionable death. `reason` is the terminal cause:
   `:fenced_instance_id`, `:group_authorization_failed`, `{:crashed, module}` (the
   exception module that crashed the heartbeat), `{:error, atom}` (an unrecoverable
-  heartbeat error), `{:client_died, term}`, or `{:crash_loop, term}` (the heartbeat
-  crashed repeatedly within the window and the member gave up — see
-  `crash_rejoin_max_restarts`). The emitted metadata also carries a flat,
+  heartbeat error), `{:client_died, term}`, `{:consumer_supervisor_down, term}`, or
+  `{:crash_loop, term}` (the heartbeat crashed repeatedly within the window and
+  the member gave up — see `crash_rejoin_max_restarts`). The emitted metadata also carries a flat,
   low-cardinality `terminal_class` atom derived from `reason` — tag alerts on it;
   see the `[:kafka_ex, :consumer, :member_terminated]` module-doc entry for the
   full mapping.
@@ -732,7 +733,12 @@ defmodule KafkaEx.Telemetry do
   @spec emit_member_terminated(
           binary(),
           binary(),
-          atom() | {:crashed, module()} | {:error, atom()} | {:client_died, term()} | {:crash_loop, term()}
+          atom()
+          | {:crashed, module()}
+          | {:error, atom()}
+          | {:client_died, term()}
+          | {:consumer_supervisor_down, term()}
+          | {:crash_loop, term()}
         ) :: :ok
   def emit_member_terminated(group_id, member_id, reason) do
     :telemetry.execute(

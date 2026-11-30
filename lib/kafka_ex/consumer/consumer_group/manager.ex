@@ -193,11 +193,13 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   @crash_rejoin_max_restarts 10
   @crash_rejoin_window_ms 60_000
 
-  # Best effort, as brod: a coordinator that does not answer LeaveGroup must not hold the stop.
-  @leave_timeout 1_000
+  # Best effort: a coordinator that does not answer LeaveGroup must not hold the stop.
+  @leave_timeout 5_000
   @min_shutdown 25_000
   @default_consumer_shutdown 5_000
   @shutdown_margin 5_000
+  # A join in flight holds the coordinator connection, so the LeaveGroup waits for it within the minimum shutdown.
+  @join_wait @min_shutdown - @leave_timeout - @shutdown_margin
 
   defp get_with_default(opts, key, default) do
     Keyword.get(opts, key, Application.get_env(:kafka_ex, key, default))
@@ -526,27 +528,11 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # When terminating, inform the group coordinator that this member is leaving
   # the group so that the group can rebalance without waiting for a session
   # timeout.
-  def terminate(reason, %State{generation_id: nil, member_id: nil} = state) do
-    emit_termination_telemetry(reason, state)
-    stop_joiner(state)
-    Process.unlink(state.client)
-    GenServer.stop(state.client, :normal)
-  end
-
   def terminate(reason, %State{} = state) do
     emit_termination_telemetry(reason, state)
-    stop_joiner(state)
+    state = await_joiner(state)
     stop_consumer(state)
-
-    if is_nil(state.group_instance_id) do
-      {:ok, _state} = leave(state)
-    else
-      Logger.debug(
-        "Static member (group_instance_id=#{inspect(state.group_instance_id)}); skipping LeaveGroup " <>
-          "so the broker retains the assignment until session timeout"
-      )
-    end
-
+    leave(state)
     Process.unlink(state.client)
     GenServer.stop(state.client, :normal)
 
@@ -569,6 +555,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   defp termination_reason({:shutdown, {:terminal, reason}}), do: reason
   defp termination_reason({:shutdown, {:error, reason}}), do: {:error, reason}
   defp termination_reason({:shutdown, {:client_died, reason}}), do: {:client_died, reason}
+  defp termination_reason({:shutdown, {:consumer_supervisor_down, reason}}), do: {:consumer_supervisor_down, reason}
   defp termination_reason({exception, stacktrace}) when is_list(stacktrace), do: {:crashed, crash_module(exception)}
   defp termination_reason(_), do: nil
 
@@ -761,7 +748,16 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
   # broker that the member is leaving the group without having to wait for the
   # session timeout to expire. Leaving a group triggers a rebalance for the
   # remaining group members.
-  defp leave(%State{client: client, group_name: group_name, member_id: member_id} = state) do
+  defp leave(%State{member_id: nil}), do: :ok
+
+  defp leave(%State{group_instance_id: instance_id}) when not is_nil(instance_id) do
+    Logger.debug(
+      "Static member (group_instance_id=#{inspect(instance_id)}); skipping LeaveGroup " <>
+        "so the broker retains the assignment until session timeout"
+    )
+  end
+
+  defp leave(%State{client: client, group_name: group_name, member_id: member_id}) do
     case Client.request(client, {:leave_group, group_name, member_id, []}, @leave_timeout) do
       {:ok, _} ->
         Logger.debug("Left consumer group #{group_name}")
@@ -769,8 +765,6 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
       {:error, reason} ->
         Logger.warning("Received error #{inspect(reason)}, consumer group manager will exit regardless.")
     end
-
-    {:ok, state}
   end
 
   # When instructed that a rebalance is in progress, a group member must rejoin
@@ -830,8 +824,27 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
   defp joined({:raised, exception, stacktrace}, _state), do: reraise(exception, stacktrace)
 
-  defp stop_joiner(%State{joiner: joiner}) when is_pid(joiner), do: Process.exit(joiner, :kill)
-  defp stop_joiner(_state), do: :ok
+  # The joiner may hold a member id the manager has not seen yet; leaving without it leaves a ghost member.
+  defp await_joiner(%State{joiner: joiner} = state) when is_pid(joiner) do
+    ref = Process.monitor(joiner)
+
+    receive do
+      {:joined, ^joiner, {:ok, %State{} = joined, _assignments}} ->
+        %State{state | member_id: joined.member_id, generation_id: joined.generation_id}
+
+      {:joined, ^joiner, _failed} ->
+        state
+
+      {:DOWN, ^ref, :process, ^joiner, _reason} ->
+        state
+    after
+      @join_wait ->
+        Process.exit(joiner, :kill)
+        state
+    end
+  end
+
+  defp await_joiner(state), do: state
 
   defp stop_terminal(%State{} = state, reason) do
     {:stop, {:shutdown, {:terminal, reason}}, state}

@@ -154,7 +154,7 @@ defmodule KafkaEx.Consumer.ConsumerGroupProtocolOptionTest do
         child.shutdown
       end
 
-      assert shutdown.(shutdown: 40_000) == 46_000
+      assert shutdown.(shutdown: 40_000) == 50_000
       assert shutdown.(shutdown: 10_000) == 25_000
     end
 

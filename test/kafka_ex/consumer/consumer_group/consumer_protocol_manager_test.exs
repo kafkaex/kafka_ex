@@ -1289,6 +1289,33 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManagerTest do
     end
   end
 
+  describe "shutdown epoch" do
+    test "an epoch that arrived during an assign is shared before the final commits" do
+      quiet(fn ->
+        %{manager: manager} = start_group()
+        {_member_id, %{0 => p0}} = join_with([0])
+        epoch = :sys.get_state(manager).epoch_ref
+        :ok = GenServer.call(p0, :block_stop)
+        FakeConsumer.block_init(self(), {"a", 1})
+
+        {from, hb} = poke(manager)
+        reply_ok(from, hb, 2, assignment([{@id_a, "a", [0, 1]}]))
+        assert_receive {:init_blocked, p1, {"a", 1}}, 2_000
+        {from, hb} = poke(manager)
+        reply_ok(from, hb, 3)
+        :ok = await_state(manager, &(&1.member_epoch == 3))
+
+        spawn(fn -> GenServer.stop(manager, :shutdown, 30_000) end)
+        :ok = await_blocked_in_terminate(manager)
+        send(p1, :release_init)
+
+        assert_receive {:stop_blocked, ^p0, {"a", 0}}, 2_000
+        assert :atomics.get(epoch, 1) == 3
+        send(p0, :release_stop)
+      end)
+    end
+  end
+
   describe "shutdown keepalive" do
     test "the keepalive dies with a manager killed during its shutdown" do
       quiet(fn ->

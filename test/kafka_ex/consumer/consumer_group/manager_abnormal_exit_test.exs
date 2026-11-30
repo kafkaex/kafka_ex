@@ -182,6 +182,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerAbnormalExitTest do
       assert_receive {:member_terminated, _, %{reason: {:client_died, :killed}}}
     end
 
+    test "a dead consumer supervisor emits {:consumer_supervisor_down, _}" do
+      Manager.terminate({:shutdown, {:consumer_supervisor_down, :killed}}, terminate_state())
+
+      assert_receive {:member_terminated, _, %{reason: {:consumer_supervisor_down, :killed}, terminal_class: :other}}
+    end
+
     test "a callback raise / give-up emits {:crashed, module}" do
       Manager.terminate({%RuntimeError{message: "boom"}, []}, terminate_state())
 

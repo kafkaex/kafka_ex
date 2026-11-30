@@ -92,31 +92,36 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerNonblockingTest do
 
   test "answers queries while a JoinGroup is held" do
     sup = start_group(1)
-    assert_receive {:join_held, _from}, 2_000
+    assert_receive {:join_held, from}, 2_000
 
     assert ConsumerGroup.generation_id(sup, 1_000) == nil
 
+    GenServer.reply(from, {:ok, %JoinGroup{member_id: "m1", leader_id: "m2", generation_id: 1, members: []}})
     Supervisor.stop(sup)
   end
 
   test "assignments asked for before the first sync are an empty list" do
     sup = start_group(1)
-    assert_receive {:join_held, _from}, 2_000
+    assert_receive {:join_held, from}, 2_000
 
     assert ConsumerGroup.assignments(sup, 1_000) == []
 
+    GenServer.reply(from, {:ok, %JoinGroup{member_id: "m1", leader_id: "m2", generation_id: 1, members: []}})
     Supervisor.stop(sup)
   end
 
-  test "a group stopped during a rejoin leaves the group within its shutdown budget" do
+  test "a group stopped during a rejoin waits for the join and then leaves the group" do
     sup = start_group(2)
     assert_receive {:started, {"t", 0}}, 2_000
     GenServer.cast(ConsumerGroup.get_manager_pid(sup), {:rejoin_required, :illegal_generation, 1})
-    assert_receive {:join_held, _from}, 2_000
+    assert_receive {:join_held, from}, 2_000
 
-    {micros, :ok} = :timer.tc(fn -> Supervisor.stop(sup) end)
+    stop = Task.async(fn -> :timer.tc(fn -> Supervisor.stop(sup) end) end)
+    Process.sleep(100)
+    GenServer.reply(from, {:ok, %JoinGroup{member_id: "m1", leader_id: "m2", generation_id: 2, members: []}})
 
-    assert_receive {:left, "m1"}, 1_000
+    assert {micros, :ok} = Task.await(stop)
+    assert_received {:left, "m1"}
     assert micros < 5_000_000
   end
 
@@ -128,6 +133,17 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerNonblockingTest do
     {:ok, manager} = Manager.start_link({{ProbeConsumer, NoopConsumer}, "nonblocking-group", ["t"], opts})
     Process.unlink(manager)
     {manager, Process.monitor(manager)}
+  end
+
+  test "a member stopped during its first join leaves with the member id the join returns" do
+    {manager, ref} = start_manager(1)
+    assert_receive {:join_held, from}, 2_000
+
+    Process.exit(manager, :shutdown)
+    GenServer.reply(from, {:ok, %JoinGroup{member_id: "m1", leader_id: "m2", generation_id: 1, members: []}})
+
+    assert_receive {:left, "m1"}, 2_000
+    assert_receive {:DOWN, ^ref, :process, ^manager, :shutdown}, 2_000
   end
 
   test "a joiner that exits instead of reporting stops the manager with its reason" do
@@ -149,14 +165,14 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ManagerNonblockingTest do
     assert_received {:left, "m1"}
   end
 
-  test "a LeaveGroup the coordinator does not answer holds the stop for about a second" do
+  test "a LeaveGroup the coordinator does not answer holds the stop for about five seconds" do
     sup = start_group(:leave)
     assert_receive {:started, {"t", 0}}, 2_000
 
     {micros, :ok} = :timer.tc(fn -> Supervisor.stop(sup) end)
 
     assert_received {:leave_held, "m1"}
-    assert micros < 3_000_000
+    assert micros < 7_000_000
   end
 
   test "starts its consumers while the group supervisor does not answer" do

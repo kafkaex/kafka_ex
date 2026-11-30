@@ -10,6 +10,8 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers do
   alias KafkaEx.Cluster.Topic
   alias Kayrock.ErrorCode
 
+  require Logger
+
   @doc """
   Converts a Kayrock Metadata response to ClusterMetadata.
   """
@@ -28,7 +30,9 @@ defmodule KafkaEx.Protocol.Kayrock.Metadata.ResponseHelpers do
 
     {:ok, cluster_metadata}
   rescue
-    e -> {:error, Error.build(:parse_error, %{exception: e})}
+    e ->
+      Logger.warning("Metadata response could not be parsed: #{Exception.message(e)}")
+      {:error, Error.build(:parse_error, %{exception: e})}
   end
 
   @doc """

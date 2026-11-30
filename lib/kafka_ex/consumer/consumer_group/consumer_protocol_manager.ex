@@ -1029,7 +1029,7 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
 
   defp step(%State{phase: :stable, target: %MapSet{}} = state) do
     state = state |> resolve_topic_names() |> start_due_restarts()
-    revoked = state.owned |> Map.keys() |> Enum.reject(&MapSet.member?(state.target, &1))
+    revoked = revoked(state)
 
     cond do
       # Shared only now: a consumer outside the target could still commit with it.
@@ -1560,6 +1560,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
     deadline = now_ms() + timeout
     state = if match?(%{kind: :assign}, state.op), do: await_op(state, timeout), else: state
     state = await_starts(state, deadline)
+    # An epoch that arrived during an op is shared here, unless a consumer outside the target would commit with it.
+    if match?(%State{phase: :stable, target: %MapSet{}}, state) and revoked(state) == [], do: share_epoch(state)
     stop_all_consumers(state, lost)
     await_op(state, timeout)
     stop_keepalive(keepalive)
@@ -1862,6 +1864,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.ConsumerProtocolManager do
   defp topic_partition(state, {_topic_id, partition} = key), do: {state.owned[key].topic, partition}
 
   defp topic_partition_for(state, {topic_id, partition}), do: {Map.fetch!(state.topic_names, topic_id), partition}
+
+  defp revoked(%State{} = state), do: state.owned |> Map.keys() |> Enum.reject(&MapSet.member?(state.target, &1))
 
   defp share_epoch(%State{epoch_ref: ref, member_epoch: epoch} = state) do
     :atomics.put(ref, 1, epoch)

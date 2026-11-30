@@ -120,9 +120,11 @@ remove it from your configuration at your convenience.
 ## A broker that refuses SASL authentication answers with the SASL error
 
 A request sent to one broker whose SASL authentication fails now ends with the
-broker's verdict, for example `{:error, :sasl_authentication_failed}`, or the
-client's own SASL configuration error, instead of `{:error, :no_broker}`. Retries are unchanged, and consumers and consumer
-groups ride it out as before. Code that matched `:no_broker` to detect wrong
+broker's verdict, for example `{:error, :sasl_authentication_failed}`, or one of
+the client's SASL configuration errors `:plain_requires_tls`,
+`:missing_token_provider` and `:invalid_token`, instead of `{:error, :no_broker}`.
+Other client-side SASL failures still give `:no_broker`. Retries are unchanged,
+and consumers and consumer groups ride it out as before. Code that matched `:no_broker` to detect wrong
 credentials should match the SASL error instead.
 
 ## `describe_group/3`, `metadata/2,3` and `list_groups/2` return a bare error atom

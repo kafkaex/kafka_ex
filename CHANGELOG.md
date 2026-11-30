@@ -156,11 +156,12 @@
 * **A broker that refuses SASL authentication answers with the SASL error, not `:no_broker`.** A request sent
   to one broker whose SASL authentication failed (wrong or revoked password, rejected token) ended with
   `{:error, :no_broker}`. It now ends with the broker's verdict, such as `{:error, :sasl_authentication_failed}`,
-  or the client's own SASL configuration error, such as `{:error, :plain_requires_tls}`, as `usage-rules.md`
-  documents. Retries are unchanged: the SASL errors are retried wherever `:no_broker` was, so
-  consumers and consumer groups still ride out a refusal (for example during a credential rotation). A broker
-  that cannot be reached, a network failure during SASL and an unreachable token provider still give
-  `:no_broker`, and requests that try several brokers (metadata, ApiVersions, coordinator lookup) still give
+  or one of the client's SASL configuration errors `:plain_requires_tls`, `:missing_token_provider` and
+  `:invalid_token`, as `usage-rules.md` documents. Retries are unchanged: the SASL errors are retried wherever
+  `:no_broker` was, so consumers and consumer groups still ride out a refusal (for example during a credential
+  rotation). A broker that cannot be reached and other client-side failures, for example a network failure
+  during SASL, an unreachable token provider or MSK IAM without AWS credentials, still give `:no_broker`, and
+  requests that try several brokers (metadata, ApiVersions, coordinator lookup) still give
   `:no_broker` when every broker fails.
 * **`KafkaEx.API.metadata/2,3` no longer crashes its caller when a Metadata reply fails to convert.**
   The reply parser rescued the failure into a shape the client did not handle, so the caller's
@@ -173,16 +174,23 @@
   member ran JoinGroup and SyncGroup inside its own process and started and stopped its consumers
   through the group's supervisor, so a stop that came during a rebalance waited the whole 25 s
   shutdown and was killed before LeaveGroup; the partitions then waited `session_timeout` to move.
-  Join and sync now run in a linked helper process and the member owns its consumer supervisor,
-  so the stop is immediate and a member that already has a member id sends LeaveGroup (a member
-  still on its first join has none to leave with, as before). The member answers
+  Join and sync now run in a linked helper process and the member owns its consumer supervisor.
+  A stop during a join waits for it (at most 15 s, as the join holds the coordinator connection)
+  and leaves with the member id the join returned, so a member stopped on its first join leaves
+  the group too. The member answers
   `ConsumerGroup.generation_id/1` and the other queries during a rebalance, with the values of the
   generation it is leaving, and the join-retry and SyncGroup-retry backoffs no longer block it. The
   classic group's supervisor no longer has a `:consumer` child; a consumer supervisor that gives
-  up stops the member with `{:shutdown, {:consumer_supervisor_down, reason}}`.
-  LeaveGroup is best effort, as in brod: the member waits at most 1 s for its reply (it waited up
-  to the request budget), and its child `shutdown:` is its consumers' `:shutdown` plus that second
-  and a 5 s margin, never under the old 25 s, so a long consumer drain is not cut off.
+  up stops the member with `{:shutdown, {:consumer_supervisor_down, reason}}`, reported by
+  `member_terminated` as `{:consumer_supervisor_down, reason}`.
+  LeaveGroup is best effort: the member waits at most 5 s for its reply (it waited up to the
+  request budget), and its child `shutdown:` is its consumers' `:shutdown` plus those 5 s and a
+  5 s margin, never under the old 25 s, so a long consumer drain is not cut off.
+* **A KIP-848 member that stops during an assignment commits with its newest epoch.** An epoch the
+  broker sent while consumers were still starting reached the consumers only once the assignment
+  finished, so a stop in that window made the final commits with the previous epoch, which a
+  broker without KIP-1251 rejects. The member now hands the newest epoch to its consumers before
+  it stops them, unless one of them owns a partition the broker already took away.
 * **A KIP-848 group member killed while it shuts down no longer leaves its shutdown heartbeat
   running.** The process that keeps the member in the group while its consumers stop was not
   linked to the member, so a member killed in that window (e.g. after its shutdown timeout) left it
