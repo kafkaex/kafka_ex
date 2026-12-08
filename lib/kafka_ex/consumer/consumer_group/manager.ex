@@ -659,9 +659,10 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Manager do
 
     assignments =
       if is_leader do
-        partitions = Assignment.assignable_partitions(new_state.client, new_state.topics, new_state.group_name)
-        member_ids = Enum.map(join_response.members, & &1.member_id)
-        Assignment.for_members(member_ids, partitions, new_state.partition_assignment_callback)
+        subscriptions = Assignment.subscriptions(join_response.members, new_state.topics)
+        topics = Enum.uniq(new_state.topics ++ Enum.flat_map(subscriptions, fn {_member_id, topics} -> topics end))
+        partitions = Assignment.assignable_partitions(new_state.client, topics, new_state.group_name)
+        Assignment.for_subscriptions(subscriptions, partitions, new_state.partition_assignment_callback)
       else
         []
       end

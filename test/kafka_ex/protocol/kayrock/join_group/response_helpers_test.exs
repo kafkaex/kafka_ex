@@ -67,6 +67,45 @@ defmodule KafkaEx.Protocol.Kayrock.JoinGroup.ResponseHelpersTest do
       assert %JoinGroup.Member{member_id: "member-2", member_metadata: <<4, 5, 6>>} = m2
     end
 
+    test "decodes each member's subscribed topics from its metadata" do
+      metadata =
+        IO.iodata_to_binary(
+          Kayrock.GroupProtocolMetadata.serialize(%Kayrock.GroupProtocolMetadata{topics: ["t1", "t2"]})
+        )
+
+      response = %{
+        error_code: 0,
+        generation_id: 1,
+        protocol_name: "assign",
+        leader: "member-1",
+        member_id: "member-1",
+        members: [
+          %{member_id: "member-1", metadata: metadata},
+          %{member_id: "member-2", metadata: <<1, 2, 3>>}
+        ]
+      }
+
+      assert {:ok, %JoinGroup{members: [m1, m2]}} = ResponseHelpers.parse_response(response, fn _ -> nil end)
+      assert %JoinGroup.Member{member_metadata: ^metadata, subscribed_topic_names: ["t1", "t2"]} = m1
+      assert %JoinGroup.Member{member_metadata: <<1, 2, 3>>, subscribed_topic_names: nil} = m2
+    end
+
+    test "ignores bytes after the subscribed topics (newer subscription versions)" do
+      metadata = <<1::16, 1::32, 2::16, "t1", 0::32, 0::32, "extra">>
+
+      response = %{
+        error_code: 0,
+        generation_id: 1,
+        protocol_name: "assign",
+        leader: "m",
+        member_id: "m",
+        members: [%{member_id: "m", metadata: metadata}]
+      }
+
+      assert {:ok, %JoinGroup{members: [%JoinGroup.Member{subscribed_topic_names: ["t1"]}]}} =
+               ResponseHelpers.parse_response(response, fn _ -> nil end)
+    end
+
     test "returns error for non-zero error code" do
       response = %{
         error_code: 25,

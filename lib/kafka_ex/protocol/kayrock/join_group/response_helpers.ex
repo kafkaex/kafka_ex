@@ -75,10 +75,26 @@ defmodule KafkaEx.Protocol.Kayrock.JoinGroup.ResponseHelpers do
     Enum.map(kayrock_members, fn member ->
       %JoinGroup.Member{
         member_id: member.member_id,
-        member_metadata: member.metadata
+        member_metadata: member.metadata,
+        subscribed_topic_names: subscribed_topic_names(member.metadata)
       }
     end)
   end
 
   defp extract_members(_), do: []
+
+  # The topics of a ConsumerProtocolSubscription (version, topics, ...); bytes
+  # after the topics, from newer subscription versions, are ignored as Kafka
+  # does. Metadata in any other format gives nil.
+  defp subscribed_topic_names(<<_version::16-signed, count::32-signed, rest::binary>>) when count >= 0,
+    do: topic_names(count, rest, [])
+
+  defp subscribed_topic_names(_), do: nil
+
+  defp topic_names(0, _rest, acc), do: Enum.reverse(acc)
+
+  defp topic_names(count, <<size::16-signed, name::binary-size(size), rest::binary>>, acc) when size >= 0,
+    do: topic_names(count - 1, rest, [name | acc])
+
+  defp topic_names(_count, _rest, _acc), do: nil
 end
