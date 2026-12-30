@@ -207,6 +207,15 @@
   `KafkaEx.API.metadata(client, ["orders"])` read the list as options and requested every topic.
   It now behaves like `metadata(client, ["orders"], [])`. Modules that `use KafkaEx.API` get the
   same fix in `metadata/1`, plus a new `metadata/2` mirroring `metadata/3`.
+* **A classic consumer group leader assigns every member's topics, each only to the members that
+  subscribe to it (#616).** The leader assigned the partitions of its own topics to all members and
+  ignored the topics the other members subscribe to. In a group whose members subscribe to different
+  topics, such as during a rolling deploy that adds or removes a topic, a topic only the other members
+  subscribe to went unconsumed, and members were given topics they do not subscribe to. The leader now
+  reads each member's topics from JoinGroup (new `KafkaEx.Messages.JoinGroup.Member.subscribed_topic_names`).
+  The default round robin skips members not subscribed to a partition's topic; a custom
+  `:partition_assignment_callback` is called once per set of members subscribing to the same topics.
+  Groups whose members all subscribe to the same topics are assigned as before.
 
 ## 1.2.0 (2026-11-07)
 

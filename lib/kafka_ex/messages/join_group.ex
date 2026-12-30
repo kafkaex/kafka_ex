@@ -14,13 +14,17 @@ defmodule KafkaEx.Messages.JoinGroup do
     (as bytes) that was sent by this member in their join request.
     For consumer groups, this is typically a serialized GroupProtocolMetadata
     struct containing the list of topics the member is interested in.
+
+    `subscribed_topic_names` is that list of topics, decoded from
+    `member_metadata`, or `nil` when the metadata is not in that format.
     """
 
-    defstruct [:member_id, :member_metadata]
+    defstruct [:member_id, :member_metadata, :subscribed_topic_names]
 
     @type t :: %__MODULE__{
             member_id: binary(),
-            member_metadata: bitstring()
+            member_metadata: bitstring(),
+            subscribed_topic_names: [binary()] | nil
           }
   end
 

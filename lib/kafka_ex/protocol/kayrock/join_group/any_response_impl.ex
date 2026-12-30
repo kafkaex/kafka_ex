@@ -12,7 +12,8 @@ defimpl KafkaEx.Protocol.Kayrock.JoinGroup.Response, for: Any do
 
   Note: `group_instance_id` in V5+ members is NOT extracted — the domain
   layer does not use it yet. The existing `extract_members/1` helper only
-  maps `member_id` and `metadata`, which works for all versions.
+  maps `member_id` and `metadata` (and the topics decoded from `metadata`),
+  which works for all versions.
   """
 
   alias KafkaEx.Protocol.Kayrock.JoinGroup.ResponseHelpers

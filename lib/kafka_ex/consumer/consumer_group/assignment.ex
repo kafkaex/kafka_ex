@@ -9,6 +9,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Assignment do
   """
 
   alias KafkaEx.API, as: KafkaExAPI
+  alias KafkaEx.Consumer.ConsumerGroup.PartitionAssignment
+  alias KafkaEx.Messages.JoinGroup
   require Logger
 
   @max_topic_retries 5
@@ -87,6 +89,68 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Assignment do
   def for_members(members, partitions, callback) do
     assignments = Map.new(callback.(members, partitions))
     Enum.map(members, &{&1, pack_assignments(Map.get(assignments, &1, []))})
+  end
+
+  @doc """
+  Each JoinGroup member's subscribed topics, as `[{member_id, [topic]}]`.
+  A member whose subscription could not be decoded gets `default_topics`.
+  """
+  @spec subscriptions([JoinGroup.Member.t()], [binary()]) :: [{binary(), [binary()]}]
+  def subscriptions(members, default_topics) do
+    Enum.map(members, &{&1.member_id, &1.subscribed_topic_names || default_topics})
+  end
+
+  @doc """
+  Like `for_members/3`, but each partition goes only to members subscribed to its
+  topic. With the default `PartitionAssignment.round_robin/2`, one round robin
+  runs over all partitions and skips members not subscribed to a partition's
+  topic. Any other `callback` runs once for each set of members subscribed to the
+  same topics, with those topics' partitions. Partitions of a topic no member
+  subscribes to are not assigned.
+  """
+  @spec for_subscriptions([{binary(), [binary()]}], [{binary(), integer()}], function()) :: [{binary(), list()}]
+  def for_subscriptions(subscriptions, partitions, callback) do
+    members = Enum.map(subscriptions, fn {member_id, _topics} -> member_id end)
+    subscribed = for {_member_id, topics} <- subscriptions, topic <- topics, into: MapSet.new(), do: topic
+    partitions = Enum.filter(partitions, fn {topic, _partition} -> topic in subscribed end)
+
+    assignments =
+      if callback == (&PartitionAssignment.round_robin/2) do
+        round_robin(subscriptions, partitions)
+      else
+        partitions
+        |> Enum.group_by(fn {topic, _partition} -> subscribers(subscriptions, topic) end)
+        |> Enum.flat_map(fn {subscribers, partitions} -> callback.(subscribers, partitions) end)
+        |> Enum.group_by(fn {member_id, _} -> member_id end, fn {_, assigned} -> assigned end)
+        |> Map.new(fn {member_id, assigned} -> {member_id, Enum.concat(assigned)} end)
+      end
+
+    for_members(members, partitions, fn _members, _partitions -> assignments end)
+  end
+
+  defp subscribers(subscriptions, topic) do
+    for {member_id, topics} <- subscriptions, topic in topics, do: member_id
+  end
+
+  # Every partition's topic must have a subscriber, or next_subscriber/3 never
+  # returns; for_subscriptions/3 drops the others.
+  defp round_robin(subscriptions, partitions) do
+    members = List.to_tuple(subscriptions)
+
+    {assignments, _next} =
+      Enum.reduce(partitions, {%{}, 0}, fn {topic, _partition} = partition, {assignments, next} ->
+        index = next_subscriber(members, topic, next)
+        {member_id, _topics} = elem(members, index)
+        {Map.update(assignments, member_id, [partition], &(&1 ++ [partition])), index + 1}
+      end)
+
+    assignments
+  end
+
+  defp next_subscriber(members, topic, index) do
+    index = rem(index, tuple_size(members))
+    {_member_id, topics} = elem(members, index)
+    if topic in topics, do: index, else: next_subscriber(members, topic, index + 1)
   end
 
   defp pack_assignments(assignments) do

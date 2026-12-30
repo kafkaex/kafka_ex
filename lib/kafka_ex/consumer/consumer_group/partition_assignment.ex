@@ -35,6 +35,12 @@ defmodule KafkaEx.Consumer.ConsumerGroup.PartitionAssignment do
   `members` is a list of member IDs and `partitions` is a list of partitions
   that need to be assigned to a group member.
 
+  Every member in `members` subscribes to the topics of `partitions`. When the
+  group's members subscribe to different topics, the callback is called once
+  for each set of members that subscribe to the same topics. The default,
+  `round_robin/2`, is not called in that case: one round robin runs over all
+  partitions, skipping members not subscribed to a partition's topic.
+
   The return value must be a map with member IDs as keys and a list of
   partition assignments as values. For each member ID in the returned map, the
   assigned partitions will become the `assignments` argument to
