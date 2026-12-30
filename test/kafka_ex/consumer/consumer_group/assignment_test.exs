@@ -70,6 +70,19 @@ defmodule KafkaEx.Consumer.ConsumerGroup.AssignmentTest do
                Assignment.for_subscriptions(subscriptions, partitions, @round_robin)
     end
 
+    @tag timeout: 2_000
+    test "round robin leaves a topic no member subscribes to unassigned" do
+      assert [{"m1", [{"t1", [0]}]}] =
+               Assignment.for_subscriptions([{"m1", ["t1"]}], [{"t2", 0}, {"t1", 0}], @round_robin)
+    end
+
+    test "a custom strategy is not run for a topic no member subscribes to" do
+      callback = fn [member | _], partitions -> %{member => partitions} end
+
+      assert [{"m1", [{"t1", [0]}]}] =
+               Assignment.for_subscriptions([{"m1", ["t1"]}], [{"t2", 0}, {"t1", 0}], callback)
+    end
+
     test "a custom strategy is run once per set of members sharing the same topics" do
       test_pid = self()
 

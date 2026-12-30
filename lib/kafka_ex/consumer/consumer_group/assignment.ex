@@ -105,11 +105,14 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Assignment do
   topic. With the default `PartitionAssignment.round_robin/2`, one round robin
   runs over all partitions and skips members not subscribed to a partition's
   topic. Any other `callback` runs once for each set of members subscribed to the
-  same topics, with those topics' partitions.
+  same topics, with those topics' partitions. Partitions of a topic no member
+  subscribes to are not assigned.
   """
   @spec for_subscriptions([{binary(), [binary()]}], [{binary(), integer()}], function()) :: [{binary(), list()}]
   def for_subscriptions(subscriptions, partitions, callback) do
     members = Enum.map(subscriptions, fn {member_id, _topics} -> member_id end)
+    subscribed = for {_member_id, topics} <- subscriptions, topic <- topics, into: MapSet.new(), do: topic
+    partitions = Enum.filter(partitions, fn {topic, _partition} -> topic in subscribed end)
 
     assignments =
       if callback == (&PartitionAssignment.round_robin/2) do
@@ -129,8 +132,8 @@ defmodule KafkaEx.Consumer.ConsumerGroup.Assignment do
     for {member_id, topics} <- subscriptions, topic in topics, do: member_id
   end
 
-  # Every partition's topic has a subscriber: partitions come from the members'
-  # subscribed topics.
+  # Every partition's topic must have a subscriber, or next_subscriber/3 never
+  # returns; for_subscriptions/3 drops the others.
   defp round_robin(subscriptions, partitions) do
     members = List.to_tuple(subscriptions)
 
