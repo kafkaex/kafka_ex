@@ -41,6 +41,18 @@
 
 ### Changed
 
+* **Kayrock 1.1.1 is the minimum version** (`{:kayrock, "~> 1.1 and >= 1.1.1"}`). It brings these
+  fixes to KafkaEx:
+  * Compressed messages in the old v1 format get the right offsets. They were too high for a set of
+    two or more messages not starting at offset 0, so a consumer could skip records. This affects
+    Fetch v2-v3 and data still stored in the v1 format.
+  * Records from topics with `message.timestamp.type=LogAppendTime` carry the broker's append time;
+    `timestamp` held the producer's time although `timestamp_type` was `:log_append_time`.
+  * A Fetch v0-v11 response with null records (Kafka 3.0-3.9, unknown or unauthorized partition) no
+    longer raises while decoding.
+  * Zstandard works on OTP 28+ without `ezstd` under `mix` and `iex -S mix`.
+  * The `:forgotten_topics_data` fetch option takes partition ids
+    (`%{topic: "t", partitions: [0, 1]}`); partition maps raise `Kayrock.InvalidRequestError`.
 * **Elixir 1.17 is the minimum supported version** (`elixir: "~> 1.17"` in `mix.exs`).
   Elixir 1.14, 1.15 and 1.16 are no longer supported or tested. Unit tests run on Elixir 1.17 /
   OTP 25, 1.18 / OTP 27, 1.19 / OTP 28 and 1.20 / OTP 29. The OTP minimum stays at 25.
@@ -130,6 +142,8 @@
 
 ### Removed
 
+* `KafkaEx.Protocol.Kayrock.SyncGroup.ResponseDeserializer`, added in 1.2.0 to accept a null
+  SyncGroup `user_data`, was removed; Kayrock 1.1.1 decodes it.
 * `KafkaEx.Network.Behaviour`, the internal `KafkaEx.Network.Transport` behaviour and the unused
   `KafkaEx.Network.NetworkClient` functions (`create_socket/2,3,4,5`, `close_socket/1,3`,
   `send_sync_request/3`, `send_async_request/2`, `format_host/1`) were removed; connections call

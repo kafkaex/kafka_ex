@@ -57,8 +57,9 @@ defmodule KafkaEx.Mixfile do
   defp deps do
     [
       # Kayrock 1.1.0 adds the Kafka 4.4.0 protocol versions KafkaEx implements,
-      # including the KIP-848 consumer group APIs.
-      {:kayrock, "~> 1.1"},
+      # including the KIP-848 consumer group APIs. 1.1.1 decodes a null SyncGroup
+      # user_data, which classic members of a migrating group need.
+      {:kayrock, "~> 1.1 and >= 1.1.1"},
       {:telemetry, "~> 1.2"},
       {:credo, "~> 1.1", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: :dev, runtime: false},
